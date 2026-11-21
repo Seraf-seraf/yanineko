@@ -16,6 +16,7 @@
 
 # Subtitle files and subtitle source directory
 /subtitles/
+/subtitles.zip
 *.srt
 *.ass
 *.ssa
@@ -25,6 +26,10 @@
 *.sup
 *.ttml
 *.dfxp
+
+# Local character prompts and workspace attachments
+/app/*system-prompt.*
+/app/.codex-attachments/
 
 # Local environment and Vercel files
 .env
