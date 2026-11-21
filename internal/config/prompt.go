@@ -10,7 +10,7 @@ import (
 )
 
 const gzipPromptPrefix = "gzip+base64:"
-const maxDecodedSystemPromptBytes = 128 * 1024
+const maxDecodedSystemPromptBytes = 192 * 1024
 
 func loadSystemPrompt(value string) (string, error) {
 	invalid := errors.New("invalid SYSTEM_PROMPT")
