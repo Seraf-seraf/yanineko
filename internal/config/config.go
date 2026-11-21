@@ -36,7 +36,6 @@ func Load(getenv func(string) string) (Config, error) {
 		OpenAIAPIKey:          getenv("OPENAI_API_KEY"),
 		OpenAIModel:           getenv("OPENAI_MODEL"),
 		OpenAIReasoningEffort: getenv("OPENAI_REASONING_EFFORT"),
-		SystemPrompt:          getenv("SYSTEM_PROMPT"),
 		OpenAIBaseURL:         getenv("OPENAI_BASE_URL"),
 		TursoDatabaseURL:      getenv("TURSO_DATABASE_URL"),
 		TursoAuthToken:        getenv("TURSO_AUTH_TOKEN"),
@@ -67,8 +66,9 @@ func Load(getenv func(string) string) (Config, error) {
 	if !validReasoningEffort(config.OpenAIReasoningEffort) {
 		return Config{}, errors.New("invalid OPENAI_REASONING_EFFORT")
 	}
-	if strings.TrimSpace(config.SystemPrompt) == "" || strings.ContainsRune(config.SystemPrompt, '\x00') || len(config.SystemPrompt) > MaxSystemPromptBytes {
-		return Config{}, errors.New("invalid SYSTEM_PROMPT")
+	config.SystemPrompt, err = loadSystemPrompt(getenv("SYSTEM_PROMPT"))
+	if err != nil {
+		return Config{}, err
 	}
 	if config.OpenAIBaseURL != "" && !validBaseURL(config.OpenAIBaseURL) {
 		return Config{}, errors.New("invalid OPENAI_BASE_URL")
