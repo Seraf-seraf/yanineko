@@ -35,6 +35,7 @@ type Message struct {
 	Text            string      `json:"text"`
 	Caption         string      `json:"caption"`
 	ThreadID        int64       `json:"message_thread_id"`
+	IsTopicMessage  bool        `json:"is_topic_message"`
 	Entities        []Entity    `json:"entities"`
 	CaptionEntities []Entity    `json:"caption_entities"`
 	Photo           []PhotoSize `json:"photo"`

@@ -167,7 +167,7 @@ func TestDrawStatusKeepsGroupDetailsPrivateAndReturnsStoreErrors(t *testing.T) {
 			}))
 			defer server.Close()
 			update := Update{ID: 12, Message: &Message{
-				ID: 23, Chat: Chat{ID: test.chatID, Type: test.chatType}, ThreadID: test.threadID,
+				ID: 23, Chat: Chat{ID: test.chatID, Type: test.chatType}, ThreadID: test.threadID, IsTopicMessage: test.threadID != 0,
 				From: &User{ID: 55}, Text: "/draw_status@Yani_Neko_Bot abc",
 				Entities: []Entity{{Type: "bot_command", Length: len("/draw_status@Yani_Neko_Bot")}},
 			}}
@@ -211,6 +211,7 @@ func TestProcessImageCallbackChecksOwnerVersionAndFeatureFlag(t *testing.T) {
 		wantAlert  bool
 	}{
 		{name: "owner", userID: 55, version: 3, enabled: true, wantState: domain.Queued, wantAnswer: "Проверяю оплату."},
+		{name: "reply in a group without topics", userID: 55, version: 3, enabled: true, wantState: domain.Queued, wantAnswer: "Проверяю оплату."},
 		{name: "other user", userID: 56, version: 3, enabled: true, wantState: domain.Offered, wantAnswer: "Это чужой заказ.", wantAlert: true},
 		{name: "double tap", userID: 55, version: 3, enabled: true, wantState: domain.Queued, wantAnswer: "Проверяю заказ №abc."},
 		{name: "disabled", userID: 55, version: 3, enabled: false, wantState: domain.Offered, wantAnswer: "Генерация изображений сейчас недоступна.", wantAlert: true},
@@ -224,6 +225,9 @@ func TestProcessImageCallbackChecksOwnerVersionAndFeatureFlag(t *testing.T) {
 				CardID: 88, Version: 3, State: domain.Offered, ChooseBy: time.Now().Add(time.Minute),
 			}}
 			switch test.name {
+			case "reply in a group without topics":
+				store.order.Key.ThreadID = 0
+				store.order.SourceID = 8
 			case "first tap while card is sending":
 				store.order.State, store.order.Version, store.order.CardID = domain.Offering, 2, 0
 				store.order.LeaseUntil = time.Now().Add(app.TelegramImageTimeout)
@@ -253,6 +257,11 @@ func TestProcessImageCallbackChecksOwnerVersionAndFeatureFlag(t *testing.T) {
 					From: &User{ID: testBotID, IsBot: true}},
 				Data: "ynimg:abc:" + strconv.FormatInt(test.version, 10) + ":p",
 			}}
+			if test.name == "reply in a group without topics" {
+				update.CallbackQuery.Message.ReplyToMessage = &Message{ID: store.order.SourceID}
+			} else {
+				update.CallbackQuery.Message.IsTopicMessage = true
+			}
 			handled, err := client.ProcessImage(context.Background(), update, "", app.ImageOrders{
 				Store: store, BotID: testBotID,
 			}, test.enabled)

@@ -92,7 +92,7 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 		return false, nil
 	}
 	if update.CallbackQuery != nil {
-		return true, c.processImageCallback(ctx, *update.CallbackQuery, orders, enabled)
+		return true, c.processImageCallback(ctx, update, orders, enabled)
 	}
 
 	message := update.Message
@@ -134,7 +134,7 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 		}
 		incoming := domain.Incoming{
 			UpdateID:  update.ID,
-			Key:       domain.ConversationKey{ChatID: message.Chat.ID, ThreadID: message.ThreadID},
+			Key:       imageChatKey(message),
 			MessageID: message.ID,
 			Text:      args,
 			Kind:      domain.MessageText,
@@ -158,8 +158,7 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 		if orderID == "" || strings.ContainsAny(orderID, " \t\r\n") {
 			return true, c.sendImageReply(ctx, message, "Укажите номер заказа: /draw_status НОМЕР")
 		}
-		key := domain.ConversationKey{ChatID: message.Chat.ID, ThreadID: message.ThreadID}
-		order, err := orders.Status(ctx, orderID, message.From.ID, key)
+		order, err := orders.Status(ctx, orderID, message.From.ID, imageChatKey(message))
 		if errors.Is(err, app.ErrOrderNotFound) || errors.Is(err, app.ErrForeignOrder) {
 			return true, c.sendImageReply(ctx, message, "Заказ не найден.")
 		}
@@ -184,18 +183,31 @@ func eligibleImageChat(message *Message) bool {
 	}
 }
 
+// A reply to /draw can have a message_thread_id even in a group without topics.
+// Only a topic changes where Telegram should send the card and the picture.
+func imageChatKey(message *Message) domain.ConversationKey {
+	key := domain.ConversationKey{ChatID: message.Chat.ID}
+	if message.IsTopicMessage {
+		key.ThreadID = message.ThreadID
+	}
+	return key
+}
+
 func (c *Client) sendImageReply(ctx context.Context, message *Message, text string) error {
 	_, err := c.Send(ctx, domain.Outgoing{
-		Key:              domain.ConversationKey{ChatID: message.Chat.ID, ThreadID: message.ThreadID},
+		Key:              imageChatKey(message),
 		ReplyToMessageID: message.ID,
 		Text:             text,
 	})
 	return err
 }
 
-func (c *Client) processImageCallback(ctx context.Context, query CallbackQuery, orders app.ImageOrders, enabled bool) error {
+func (c *Client) processImageCallback(ctx context.Context, update Update, orders app.ImageOrders, enabled bool) error {
+	query := update.CallbackQuery
+	stage := observability.Start(ctx, update.ID, "image_callback")
 	callback, err := parseImageCallback(query.Data)
 	if err != nil {
+		stage.Outcome(ctx, "rejected", "reason", "invalid_callback")
 		_ = c.answerCallback(ctx, query.ID, "Кнопка устарела.", true)
 		return nil
 	}
@@ -203,19 +215,20 @@ func (c *Client) processImageCallback(ctx context.Context, query CallbackQuery, 
 	if message == nil || !eligibleImageChat(message) || message.From == nil ||
 		message.Date <= 0 || !message.From.IsBot || message.From.ID != c.expectedBotID ||
 		query.From == nil || query.From.ID <= 0 || query.From.IsBot {
+		stage.Outcome(ctx, "rejected", "reason", "inaccessible_card")
 		_ = c.answerCallback(ctx, query.ID, "Кнопка недоступна.", true)
 		return nil
 	}
 	action := domain.ImageAction{
 		ID:       callback.orderID,
 		AuthorID: query.From.ID,
-		Key:      domain.ConversationKey{ChatID: message.Chat.ID, ThreadID: message.ThreadID},
+		Key:      imageChatKey(message),
 		CardID:   message.ID,
 		Version:  callback.version,
 	}
 	if (callback.action == 'l' || callback.action == 'p') && !enabled {
-		key := domain.ConversationKey{ChatID: message.Chat.ID, ThreadID: message.ThreadID}
-		_, err := orders.Status(ctx, callback.orderID, query.From.ID, key)
+		stage.Outcome(ctx, "ignored", "reason", "orders_disabled")
+		_, err := orders.Status(ctx, callback.orderID, query.From.ID, action.Key)
 		switch {
 		case errors.Is(err, app.ErrForeignOrder), errors.Is(err, app.ErrOrderNotFound):
 			_ = c.answerCallback(ctx, query.ID, "Это чужой заказ.", true)
@@ -246,20 +259,27 @@ func (c *Client) processImageCallback(ctx context.Context, query CallbackQuery, 
 	if err != nil {
 		switch {
 		case errors.Is(err, app.ErrForeignOrder):
+			stage.Outcome(ctx, "rejected", "reason", "foreign_order")
 			_ = c.answerCallback(ctx, query.ID, "Это чужой заказ.", true)
 		case errors.Is(err, app.ErrOrderChanged) && order.ID != "" && order.State != domain.Offered:
+			stage.Outcome(ctx, "ignored", "reason", "already_processed", "state", order.State)
 			_ = c.answerCallback(ctx, query.ID, statusText(order, message.Chat.Type == "private"))
 		case errors.Is(err, app.ErrOrderNotFound), errors.Is(err, app.ErrOrderChanged), errors.Is(err, app.ErrInvalidOrder):
+			stage.Outcome(ctx, "rejected", "reason", "stale_card", "state", order.State)
 			_ = c.answerCallback(ctx, query.ID, "Кнопка устарела.", true)
 		case errors.Is(err, app.ErrActiveOrder):
+			stage.Outcome(ctx, "rejected", "reason", "active_order")
 			_ = c.answerCallback(ctx, query.ID, "У вас уже есть незавершённый заказ.", true)
 		case errors.Is(err, app.ErrOfferPending):
+			stage.Outcome(ctx, "rejected", "reason", "card_pending")
 			_ = c.answerCallback(ctx, query.ID, "Кнопки пока недоступны. Попробуйте ещё раз через пару секунд.")
 		default:
+			stage.Fail(ctx, "order_action_failed")
 			return err
 		}
 		return nil
 	}
+	stage.Complete(ctx, "state", order.State, "topic", message.IsTopicMessage, "has_thread", message.ThreadID > 0)
 	if callback.action == 'l' || callback.action == 'p' {
 		_ = c.answerCallback(ctx, query.ID, "Проверяю оплату.")
 		return nil

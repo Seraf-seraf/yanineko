@@ -348,7 +348,7 @@ func TestImageOrderEndToEnd(t *testing.T) {
 					t.Fatalf("worker step = %v err %v", ok, err)
 				}
 			}
-			draw := `{"update_id":42,"message":{"message_id":50,"chat":{"type":"supergroup","id":-12},"from":{"id":300},"message_thread_id":6,"text":"/draw@yanineko кот","entities":[{"type":"bot_command","offset":0,"length":14}]}}`
+			draw := `{"update_id":42,"message":{"message_id":50,"chat":{"type":"supergroup","id":-12},"from":{"id":300},"message_thread_id":6,"is_topic_message":true,"text":"/draw@yanineko кот","entities":[{"type":"bot_command","offset":0,"length":14}]}}`
 			post(draw)
 			post(draw)
 			step()
@@ -372,7 +372,7 @@ func TestImageOrderEndToEnd(t *testing.T) {
 			}
 			click := func(user int) {
 				t.Helper()
-				post(fmt.Sprintf(`{"update_id":%d,"callback_query":{"id":"cb%d","from":{"id":%d},"message":{"date":1,"message_id":25,"chat":{"id":-12,"type":"supergroup"},"message_thread_id":6,"from":{"id":123456789,"is_bot":true}},"data":%s}}`, user, user, user, strconv.Quote(data)))
+				post(fmt.Sprintf(`{"update_id":%d,"callback_query":{"id":"cb%d","from":{"id":%d},"message":{"date":1,"message_id":25,"chat":{"id":-12,"type":"supergroup"},"message_thread_id":6,"is_topic_message":true,"from":{"id":123456789,"is_bot":true}},"data":%s}}`, user, user, user, strconv.Quote(data)))
 			}
 			click(301)
 			if o, err := store.ImageByID(ctx, integrationBotID, id); err != nil || o.State != domain.Offered {
@@ -381,7 +381,7 @@ func TestImageOrderEndToEnd(t *testing.T) {
 			click(300)
 			click(300)
 			enabled = false
-			post(`{"update_id":444,"message":{"message_id":67,"chat":{"type":"supergroup","id":-12},"from":{"id":300},"message_thread_id":6,"text":"@yanineko привет"}}`)
+			post(`{"update_id":444,"message":{"message_id":67,"chat":{"type":"supergroup","id":-12},"from":{"id":300},"message_thread_id":6,"is_topic_message":true,"text":"@yanineko привет"}}`)
 			if ordinary != 1 {
 				t.Fatalf("ordinary messages processed %d times", ordinary)
 			}
