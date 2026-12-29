@@ -13,12 +13,22 @@ import (
 )
 
 type Update struct {
-	ID      int64
-	Message *Message
+	ID            int64
+	Message       *Message
+	CallbackQuery *CallbackQuery
+}
+
+type CallbackQuery struct {
+	ID              string   `json:"id"`
+	From            *User    `json:"from"`
+	Message         *Message `json:"message"`
+	InlineMessageID string   `json:"inline_message_id"`
+	Data            string   `json:"data"`
 }
 
 type Message struct {
 	ID              int64       `json:"message_id"`
+	Date            int64       `json:"date"`
 	Chat            Chat        `json:"chat"`
 	From            *User       `json:"from"`
 	SenderChat      *Chat       `json:"sender_chat"`
@@ -118,6 +128,17 @@ func ParseUpdate(reader io.Reader) (Update, bool, error) {
 		return Update{}, false, errors.New("update must contain exactly one event")
 	}
 
+	if callbackRaw, ok := envelope["callback_query"]; ok && string(callbackRaw) != "null" {
+		var query CallbackQuery
+		if err := json.Unmarshal(callbackRaw, &query); err != nil {
+			return Update{}, false, err
+		}
+		if strings.TrimSpace(query.ID) == "" || query.From == nil || query.From.ID <= 0 {
+			return Update{}, false, errors.New("invalid callback query fields")
+		}
+		update := Update{ID: updateID, CallbackQuery: &query}
+		return update, query.Message != nil, nil
+	}
 	messageRaw, hasMessage := envelope["message"]
 	if !hasMessage || string(messageRaw) == "null" {
 		return Update{ID: updateID}, false, nil
@@ -138,6 +159,12 @@ func NeedsBotUsername(update Update) bool {
 		return false
 	}
 	_, commandTarget, hasCommand := parseCommand(message)
+	if !hasCommand && message.Caption != "" {
+		caption := *message
+		caption.Text = message.Caption
+		caption.Entities = message.CaptionEntities
+		_, commandTarget, hasCommand = parseCommand(&caption)
+	}
 	if hasCommand && commandTarget != "" {
 		return true
 	}
@@ -289,25 +316,29 @@ func hasMention(message *Message, botUsername string) bool {
 }
 
 func hasTextMention(text, botUsername string) bool {
+	return textMentionIndex(text, botUsername) >= 0
+}
+
+func textMentionIndex(text, botUsername string) int {
 	if botUsername == "" {
-		return false
+		return -1
 	}
 
 	mentionLength := len(botUsername) + 1
 	for offset := 0; offset < len(text); {
 		at := strings.IndexByte(text[offset:], '@')
 		if at < 0 {
-			return false
+			return -1
 		}
 		start := offset + at
 		end := start + mentionLength
 		if end <= len(text) && strings.EqualFold(text[start+1:end], botUsername) &&
 			mentionBoundaryBefore(text, start) && mentionBoundaryAfter(text, end) {
-			return true
+			return start
 		}
 		offset = start + 1
 	}
-	return false
+	return -1
 }
 
 func mentionBoundaryBefore(text string, index int) bool {

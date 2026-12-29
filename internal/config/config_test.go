@@ -135,3 +135,14 @@ func validValues() map[string]string {
 func lookup(values map[string]string) func(string) string {
 	return func(key string) string { return values[key] }
 }
+
+func TestImageOrdersFlag(t *testing.T) {
+	for _, value := range []string{"", "false", "true", "1", "TRUE", " true ", "maybe"} {
+		v := validValues()
+		v["IMAGE_ORDERS_ENABLED"] = value
+		cfg, err := Load(lookup(v))
+		if err != nil || cfg.ImageOrdersEnabled != (value == "true") || cfg.InvalidImageOrdersFlag != (value != "" && value != "true" && value != "false") {
+			t.Errorf("flag %q handling, err %v", value, err)
+		}
+	}
+}

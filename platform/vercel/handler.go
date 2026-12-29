@@ -43,6 +43,9 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	if cfg.InvalidImageOrdersFlag {
+		slog.WarnContext(r.Context(), "image orders disabled", "code", "invalid_image_orders_flag")
+	}
 	telegramClient, err := telegram.NewClient(cfg.TelegramBotToken, cfg.TelegramBotID)
 	if err != nil {
 		slog.ErrorContext(r.Context(), "configuration unavailable", "event", "stage_failed", "phase", "config", "code", "config_invalid")
@@ -60,6 +63,13 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 		Config:      cfg,
 		BotUsername: telegramClient.GetMe,
 		LoadMedia:   telegramClient.LoadMedia,
+		ProcessImage: imageUpdates(cfg, telegramClient, func(ctx context.Context) (app.ImageOrderStore, func(), error) {
+			store, err := sqlite.Open(ctx, cfg.TursoDatabaseURL, cfg.TursoAuthToken)
+			if err != nil {
+				return nil, nil, err
+			}
+			return store, func() { _ = store.Close() }, nil
+		}),
 		Process: func(ctx context.Context, incoming domain.Incoming) error {
 			store, err := sqlite.Open(ctx, cfg.TursoDatabaseURL, cfg.TursoAuthToken)
 			if err != nil {
@@ -79,4 +89,19 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 		},
 	}
 	handler.ServeHTTP(w, r)
+}
+
+func imageUpdates(cfg config.Config, client *telegram.Client, open func(context.Context) (app.ImageOrderStore, func(), error)) func(context.Context, telegram.Update, string) (bool, error) {
+	return func(ctx context.Context, update telegram.Update, username string) (bool, error) {
+		if !cfg.ImageOrdersEnabled && telegram.IsImageOffer(update) {
+			return true, nil
+		}
+		store, closeStore, err := open(ctx)
+		if err != nil {
+			return true, err
+		}
+		defer closeStore()
+		orders := app.ImageOrders{Store: store, BotID: cfg.TelegramBotID}
+		return client.ProcessImage(ctx, update, username, orders, cfg.ImageOrdersEnabled)
+	}
 }

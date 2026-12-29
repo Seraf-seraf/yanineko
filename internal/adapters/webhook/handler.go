@@ -18,10 +18,11 @@ const MaxBodyBytes int64 = 1 << 20
 const RequestTimeout = 48 * time.Second
 
 type Handler struct {
-	Config      config.Config
-	BotUsername func(context.Context) (string, error)
-	LoadMedia   func(context.Context, telegram.Update) (telegram.MediaResult, error)
-	Process     func(context.Context, domain.Incoming) error
+	Config       config.Config
+	BotUsername  func(context.Context) (string, error)
+	LoadMedia    func(context.Context, telegram.Update) (telegram.MediaResult, error)
+	ProcessImage func(context.Context, telegram.Update, string) (bool, error)
+	Process      func(context.Context, domain.Incoming) error
 }
 
 func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +60,11 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
+	if update.CallbackQuery != nil && !telegram.IsImageUpdate(update) {
+		classification.Outcome(ctx, "ignored", "reason", "unsupported_callback")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 
 	username := ""
 	if telegram.NeedsBotUsername(update) {
@@ -77,8 +83,27 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		profileStage.Complete(ctx)
 	}
 
+	if telegram.IsImageUpdate(update) && h.ProcessImage != nil {
+		processing := observability.Start(ctx, update.ID, "image_order_processing")
+		handled, imageErr := h.ProcessImage(ctx, update, username)
+		if imageErr != nil {
+			processing.Outcome(ctx, "failed", "http_status", http.StatusServiceUnavailable)
+			http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if handled {
+			processing.Complete(ctx, "http_status", http.StatusOK)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+	}
+
 	incoming, accepted, reason := telegram.ClassifyWithReason(update, h.Config.TelegramBotID, username)
-	classificationFields := []any{"reason", reason, "chat_type", update.Message.Chat.Type}
+	chatType := ""
+	if update.Message != nil {
+		chatType = update.Message.Chat.Type
+	}
+	classificationFields := []any{"reason", reason, "chat_type", chatType}
 	if !accepted {
 		classification.Outcome(ctx, "ignored", classificationFields...)
 		w.WriteHeader(http.StatusOK)

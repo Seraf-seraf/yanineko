@@ -39,16 +39,29 @@ type replyParameters struct {
 }
 
 type sendMessageRequest struct {
-	ChatID          int64           `json:"chat_id"`
-	MessageThreadID int64           `json:"message_thread_id,omitempty"`
-	Text            string          `json:"text"`
-	ReplyParameters replyParameters `json:"reply_parameters"`
+	ChatID          int64                 `json:"chat_id"`
+	MessageThreadID int64                 `json:"message_thread_id,omitempty"`
+	Text            string                `json:"text"`
+	ReplyParameters replyParameters       `json:"reply_parameters"`
+	ReplyMarkup     *inlineKeyboardMarkup `json:"reply_markup,omitempty"`
+}
+
+type inlineKeyboardMarkup struct {
+	InlineKeyboard [][]inlineKeyboardButton `json:"inline_keyboard"`
+}
+
+type inlineKeyboardButton struct {
+	Text         string `json:"text"`
+	CallbackData string `json:"callback_data"`
 }
 
 type apiEnvelope struct {
-	OK        bool            `json:"ok"`
-	Result    json.RawMessage `json:"result"`
-	ErrorCode int             `json:"error_code"`
+	OK         bool            `json:"ok"`
+	Result     json.RawMessage `json:"result"`
+	ErrorCode  int             `json:"error_code"`
+	Parameters struct {
+		RetryAfter int64 `json:"retry_after"`
+	} `json:"parameters"`
 }
 
 type botProfile struct {
@@ -63,18 +76,26 @@ type sentMessage struct {
 
 type apiStatusError struct {
 	statusCode int
+	retryAfter time.Duration
 }
 
+func (e apiStatusError) RetryAfter() time.Duration { return e.retryAfter }
+
 func NewClient(token string, expectedBotID int64) (*Client, error) {
-	if !validBotToken(token, expectedBotID) {
+	return NewClientWithHTTP(token, expectedBotID, &http.Client{Transport: http.DefaultTransport})
+}
+
+// NewClientWithHTTP uses the Telegram API endpoint and a caller-supplied transport.
+// Tests can route this client through httptest without contacting Telegram.
+func NewClientWithHTTP(token string, expectedBotID int64, httpClient *http.Client) (*Client, error) {
+	if !validBotToken(token, expectedBotID) || httpClient == nil || httpClient.Transport == nil {
 		return nil, ErrInvalidTelegramRequest
 	}
-	httpClient := &http.Client{
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	safeClient := *httpClient
+	safeClient.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
-	return newClient(token, expectedBotID, "https://api.telegram.org", httpClient), nil
+	return newClient(token, expectedBotID, "https://api.telegram.org", &safeClient), nil
 }
 
 func newClient(token string, expectedBotID int64, baseURL string, httpClient *http.Client) *Client {
@@ -130,27 +151,38 @@ func (c *Client) call(ctx context.Context, method string, requestBody any, resul
 
 func (c *Client) callWithTimeout(ctx context.Context, method string, requestBody any, result any, timeout time.Duration) error {
 	if c == nil || c.httpClient == nil || c.baseURL == "" || !validBotToken(c.token, c.expectedBotID) ||
-		(method != "getMe" && method != "sendMessage" && method != "getFile") {
+		(method != "getMe" && method != "sendMessage" && method != "getFile" && method != "editMessageText" &&
+			method != "answerCallbackQuery" && method != "sendDocument") {
 		return ErrInvalidTelegramRequest
 	}
 
-	requestContext, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
 	var body io.Reader
+	contentType := ""
 	if requestBody != nil {
 		encoded, err := json.Marshal(requestBody)
 		if err != nil {
 			return ErrInvalidTelegramRequest
 		}
 		body = bytes.NewReader(encoded)
+		contentType = "application/json"
 	}
+	return c.callWithReader(ctx, method, body, contentType, result, timeout)
+}
+
+func (c *Client) callWithReader(ctx context.Context, method string, body io.Reader, contentType string, result any, timeout time.Duration) error {
+	if c == nil || c.httpClient == nil || c.baseURL == "" || !validBotToken(c.token, c.expectedBotID) ||
+		(method != "getMe" && method != "sendMessage" && method != "getFile" && method != "editMessageText" &&
+			method != "answerCallbackQuery" && method != "sendDocument") {
+		return ErrInvalidTelegramRequest
+	}
+	requestContext, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	request, err := http.NewRequestWithContext(requestContext, http.MethodPost, c.baseURL+"/bot"+c.token+"/"+method, body)
 	if err != nil {
 		return ErrInvalidTelegramRequest
 	}
-	if requestBody != nil {
-		request.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		request.Header.Set("Content-Type", contentType)
 	}
 	response, err := c.httpClient.Do(request)
 	if err != nil {
@@ -165,16 +197,23 @@ func (c *Client) callWithTimeout(ctx context.Context, method string, requestBody
 	if err != nil || int64(len(responseBody)) > MaxResponseBytes {
 		return ErrTelegramResponse
 	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return errors.Join(ErrTelegramAPI, apiStatusError{statusCode: response.StatusCode})
-	}
-
 	var envelope apiEnvelope
-	if err := json.Unmarshal(responseBody, &envelope); err != nil {
+	err = json.Unmarshal(responseBody, &envelope)
+	httpFailed := response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices
+	if !httpFailed && err != nil {
 		return ErrTelegramResponse
 	}
-	if !envelope.OK {
-		return errors.Join(ErrTelegramAPI, apiStatusError{statusCode: envelope.ErrorCode})
+	if httpFailed || !envelope.OK {
+		failure := apiStatusError{statusCode: envelope.ErrorCode}
+		if httpFailed {
+			failure.statusCode = response.StatusCode
+		}
+		if failure.statusCode == http.StatusTooManyRequests {
+			seconds, _ := strconv.ParseInt(response.Header.Get("Retry-After"), 10, 32)
+			seconds = max(seconds, envelope.Parameters.RetryAfter)
+			failure.retryAfter = time.Duration(min(seconds, int64(domain.DeliveryWindow/time.Second))) * time.Second
+		}
+		return errors.Join(ErrTelegramAPI, failure)
 	}
 	if len(envelope.Result) == 0 || bytes.Equal(bytes.TrimSpace(envelope.Result), []byte("null")) {
 		return ErrTelegramResponse

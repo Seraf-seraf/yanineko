@@ -1,0 +1,426 @@
+package sqlite
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"image"
+	"image/jpeg"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Seraf-seraf/yanineko/internal/adapters/botx"
+	openaiadapter "github.com/Seraf-seraf/yanineko/internal/adapters/openai"
+	"github.com/Seraf-seraf/yanineko/internal/adapters/telegram"
+	"github.com/Seraf-seraf/yanineko/internal/adapters/webhook"
+	"github.com/Seraf-seraf/yanineko/internal/app"
+	"github.com/Seraf-seraf/yanineko/internal/config"
+	"github.com/Seraf-seraf/yanineko/internal/domain"
+)
+
+type testTelegramRoute struct {
+	target    *url.URL
+	transport http.RoundTripper
+}
+
+func (r testTelegramRoute) RoundTrip(req *http.Request) (*http.Response, error) {
+	request := req.Clone(req.Context())
+	request.URL.Scheme, request.URL.Host = r.target.Scheme, r.target.Host
+	return r.transport.RoundTrip(request)
+}
+
+type imageHTTP struct {
+	t                      *testing.T
+	db                     *sql.DB
+	scenario               string
+	picture                []byte
+	mu                     sync.Mutex
+	events                 []string
+	buttons                []string
+	cancel                 string
+	purchaseKey, refundKey string
+	accessDenied           bool
+	available              domain.BCMinor
+	declined               bool
+}
+
+// Both shops compete for the same 250 BC. The HTTP fixture serializes
+// the two debits in either order, just as a transaction would.
+func (h *imageHTTP) spend() bool {
+	if h.available < domain.ImagePrice {
+		return false
+	}
+	h.available -= domain.ImagePrice
+	return true
+}
+
+func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	send := func(body any) {
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			h.t.Error(err)
+		}
+	}
+	path := r.URL.Path
+	type object = map[string]any
+	quote := object{"amountMinor": "24876", "feeMinor": "124", "totalMinor": "25000", "rate": "0.5",
+		"sender": object{"kind": "user", "id": "2"}, "recipient": object{"kind": "bot", "id": "1"}, "initiator": "bot", "initiatorId": "1"}
+	purchase := func() {
+		if h.declined {
+			send(object{"kind": "transfer", "status": "rejected", "requestId": h.purchaseKey, "code": "insufficient_funds"})
+			return
+		}
+		send(object{"requestId": h.purchaseKey, "kind": "transfer", "status": "confirmed", "operationId": "3", "quote": quote})
+	}
+	refund := func() {
+		send(object{"requestId": h.refundKey, "kind": "refund", "status": "confirmed", "operationId": "4", "originalOperationId": "3", "amountMinor": "24876", "rate": "0.5", "feeMinor": "124", "totalMinor": "25000"})
+	}
+	switch {
+	case strings.HasSuffix(path, "/sendMessage"):
+		var msg struct {
+			Text   string
+			Markup struct {
+				Buttons [][]struct {
+					Text string
+					Data string `json:"callback_data"`
+				} `json:"inline_keyboard"`
+			} `json:"reply_markup"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+			h.t.Error(err)
+		}
+		for _, row := range msg.Markup.Buttons {
+			for _, button := range row {
+				if strings.Contains(button.Text, "250 BC") {
+					h.buttons = append(h.buttons, button.Data)
+				} else if button.Text == "Отмена" {
+					h.cancel = button.Data
+				}
+			}
+		}
+		send(object{"ok": true, "result": object{"message_id": 25}})
+	case strings.HasSuffix(path, "/answerCallbackQuery"):
+		send(object{"ok": true, "result": true})
+	case strings.HasSuffix(path, "/editMessageText"):
+		send(object{"ok": true, "result": object{"message_id": 25}})
+	case path == "/api/bot/v1/rates":
+		send(object{"transfer": "0.5"})
+	case path == "/api/bot/v1/transfers":
+		var cmd object
+		if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+			h.t.Error(err)
+		}
+		if cmd["amountMinor"] != "24876" || cmd["expectedRate"] != "0.5" || cmd["userTelegramId"] != "300" {
+			h.t.Error("incorrect terms")
+		}
+		key, _ := cmd["requestId"].(string)
+		if key == "" {
+			h.t.Error("empty request id")
+		}
+		if h.purchaseKey != "" {
+			if key != h.purchaseKey || h.scenario != "unknown charge" && h.scenario != "access restored" {
+				h.t.Error("second purchase")
+			}
+			purchase()
+			return
+		}
+		h.purchaseKey = key
+		h.events = append(h.events, "buy")
+		if h.scenario == "spent elsewhere" {
+			h.spend()
+		}
+		h.declined = !h.spend()
+		if h.scenario == "landscape" && h.spend() {
+			h.t.Error("the competing payment also succeeded")
+		}
+		if h.scenario == "unknown charge" || h.scenario == "access restored" || h.scenario == "spent elsewhere" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if h.declined {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+		}
+		purchase()
+	case path == "/api/bot/v1/operations/3":
+		send(object{"operationId": "3", "kind": "transfer", "amountMinor": "24876", "feeMinor": "124", "transfer": quote})
+	case path == "/api/bot/v1/requests/"+h.purchaseKey:
+		if h.scenario == "access restored" && !h.accessDenied {
+			h.accessDenied = true
+			w.WriteHeader(http.StatusForbidden)
+			send(object{"code": "forbidden"})
+			return
+		}
+		purchase()
+	case path == "/api/bot/v1/requests/"+h.refundKey:
+		refund()
+	case path == "/api/bot/v1/refunds":
+		var cmd map[string]string
+		if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+			h.t.Error(err)
+		}
+		if len(cmd) != 2 || cmd["operationId"] != "3" || cmd["requestId"] == "" {
+			h.t.Error("refund without correct receipt")
+		}
+		h.events = append(h.events, "refund")
+		h.refundKey = cmd["requestId"]
+		if h.scenario == "unknown refund" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		refund()
+	case strings.HasSuffix(path, "/images/generations"):
+		var state string
+		var op int
+		if err := h.db.QueryRow("SELECT state,purchase_operation_id FROM image_orders").Scan(&state, &op); err != nil || state != "generating" || op != 3 {
+			h.t.Errorf("generation before durable payment: %s %d %v", state, op, err)
+		}
+		h.events = append(h.events, "generate")
+		var cmd object
+		if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+			h.t.Error(err)
+		}
+		size := "1280x720"
+		if h.scenario == "portrait" {
+			size = "720x1280"
+		}
+		if cmd["size"] != size || cmd["prompt"] != "кот" {
+			h.t.Error("wrong specification")
+		}
+		data := h.picture
+		if h.scenario == "invalid image" || h.scenario == "unknown refund" {
+			data = []byte("\x89PNG\r\n\x1a\n")
+		}
+		send(object{"data": []object{{"b64_json": base64.StdEncoding.EncodeToString(data)}}})
+	case strings.HasSuffix(path, "/sendDocument"):
+		h.events = append(h.events, "send")
+		var saved []byte
+		if err := h.db.QueryRow("SELECT jpeg FROM image_orders WHERE state='sending'").Scan(&saved); err != nil || !bytes.Equal(saved, h.picture) {
+			h.t.Error("file not persisted before send", err)
+		}
+		f, _, err := r.FormFile("document")
+		if err != nil {
+			h.t.Error(err)
+			return
+		}
+		defer f.Close()
+		got, err := io.ReadAll(f)
+		if err != nil || !bytes.Equal(got, h.picture) || r.FormValue("chat_id") != "-12" || r.FormValue("message_thread_id") != "6" {
+			h.t.Error("incorrect Telegram delivery")
+		}
+		if h.scenario == "unknown delivery" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		if h.scenario == "throttled" && slices.Index(h.events, "send") == len(h.events)-1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			send(object{"ok": false, "error_code": 429, "parameters": object{"retry_after": 15}})
+			return
+		}
+		send(object{"ok": true, "result": object{"message_id": 42}})
+	default:
+		h.t.Errorf("unexpected request %q", path)
+		http.NotFound(w, r)
+	}
+}
+
+type lateImage struct {
+	app.ImageGenerator
+	now *time.Time
+}
+
+func (g lateImage) Generate(ctx context.Context, prompt string, spec domain.ImageSpec, id string) (app.ImageResult, error) {
+	result, err := g.ImageGenerator.Generate(ctx, prompt, spec, id)
+	*g.now = g.now.Add(domain.GenerationWindow)
+	return result, err
+}
+
+func TestImageOrderEndToEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		final  domain.ImageState
+		events []string
+	}{
+		{"landscape", domain.Sent, []string{"buy", "generate", "send"}},
+		{"portrait", domain.Sent, []string{"buy", "generate", "send"}},
+		{"declined", domain.Declined, []string{"buy"}},
+		{"spent elsewhere", domain.Declined, []string{"buy"}},
+		{"canceled", domain.Canceled, nil},
+		{"unknown charge", domain.Sent, []string{"buy", "generate", "send"}},
+		{"access restored", domain.Sent, []string{"buy", "generate", "send"}},
+		{"invalid image", domain.Refunded, []string{"buy", "generate", "refund"}},
+		{"late image", domain.Refunded, []string{"buy", "generate", "refund"}},
+		{"unknown refund", domain.Refunded, []string{"buy", "generate", "refund"}},
+		{"unknown delivery", domain.Refunded, []string{"buy", "generate", "send", "refund"}},
+		{"throttled", domain.Sent, []string{"buy", "generate", "send", "send"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, err := sql.Open("turso", ":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			db.SetMaxOpenConns(1)
+			store := newStore(db)
+			defer store.Close()
+			ctx := t.Context()
+			if err := store.migrate(ctx); err != nil {
+				t.Fatal(err)
+			}
+			orientation := domain.Landscape
+			if tc.name == "portrait" {
+				orientation = domain.Portrait
+			}
+			spec := orientation.Spec()
+			var picture bytes.Buffer
+			if err := jpeg.Encode(&picture, image.NewGray(image.Rect(0, 0, spec.Width, spec.Height)), nil); err != nil {
+				t.Fatal(err)
+			}
+			api := &imageHTTP{t: t, db: db, scenario: tc.name, picture: picture.Bytes(), available: domain.ImagePrice}
+			if tc.name == "declined" {
+				api.available--
+			}
+			server := httptest.NewServer(api)
+			defer server.Close()
+			target, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &http.Client{Transport: testTelegramRoute{target: target, transport: server.Client().Transport}}
+			tg, err := telegram.NewClientWithHTTP("123456789:test", integrationBotID, client)
+			if err != nil {
+				t.Fatal(err)
+			}
+			billing, err := botx.NewClient(server.URL+"/api/bot/v1", "test", 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			generator, err := openaiadapter.NewImageGenerator("test", server.URL+"/v1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now().UTC().Truncate(time.Millisecond)
+			orders := app.ImageOrders{Store: store, BotID: integrationBotID, Now: func() time.Time { return now }}
+			jobs := app.ImageJobs{ImageOrders: orders, WorkerID: "first", ProviderID: 1, Generator: generator, Messenger: tg, Billing: billing}
+			if tc.name == "late image" {
+				jobs.Generator = lateImage{generator, &now}
+			}
+			enabled := true
+			ordinary := 0
+			handler := webhook.Handler{
+				Config:      config.Config{TelegramBotID: integrationBotID, TelegramWebhookSecret: integrationWebhookSecret},
+				BotUsername: func(context.Context) (string, error) { return "yanineko", nil },
+				ProcessImage: func(ctx context.Context, u telegram.Update, name string) (bool, error) {
+					return tg.ProcessImage(ctx, u, name, orders, enabled)
+				},
+				Process: func(context.Context, domain.Incoming) error { ordinary++; return nil },
+			}
+			post := func(body string) {
+				t.Helper()
+				req := httptest.NewRequest(http.MethodPost, "/api/webhook", strings.NewReader(body))
+				req.Header.Set("X-Telegram-Bot-Api-Secret-Token", integrationWebhookSecret)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code != 200 {
+					t.Fatalf("webhook %d: %s", rec.Code, rec.Body.String())
+				}
+			}
+			step := func() {
+				t.Helper()
+				ok, err := jobs.ProcessNext(ctx)
+				if !ok || err != nil {
+					t.Fatalf("worker step = %v err %v", ok, err)
+				}
+			}
+			draw := `{"update_id":42,"message":{"message_id":50,"chat":{"type":"supergroup","id":-12},"from":{"id":300},"message_thread_id":6,"text":"/draw@yanineko кот","entities":[{"type":"bot_command","offset":0,"length":14}]}}`
+			post(draw)
+			post(draw)
+			step()
+			var id string
+			if err := db.QueryRow("SELECT id FROM image_orders WHERE state='offered'").Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			api.mu.Lock()
+			buttons := slices.Clone(api.buttons)
+			cancel := api.cancel
+			api.mu.Unlock()
+			if len(buttons) != 2 {
+				t.Fatalf("expected two price buttons, got %d", len(buttons))
+			}
+			data := buttons[0]
+			if orientation == domain.Portrait {
+				data = buttons[1]
+			}
+			if tc.name == "canceled" {
+				data = cancel
+			}
+			click := func(user int) {
+				t.Helper()
+				post(fmt.Sprintf(`{"update_id":%d,"callback_query":{"id":"cb%d","from":{"id":%d},"message":{"date":1,"message_id":25,"chat":{"id":-12,"type":"supergroup"},"message_thread_id":6,"from":{"id":123456789,"is_bot":true}},"data":%s}}`, user, user, user, strconv.Quote(data)))
+			}
+			click(301)
+			if o, err := store.ImageByID(ctx, integrationBotID, id); err != nil || o.State != domain.Offered {
+				t.Fatal("foreign choice accepted", o.State, err)
+			}
+			click(300)
+			click(300)
+			enabled = false
+			post(`{"update_id":444,"message":{"message_id":67,"chat":{"type":"supergroup","id":-12},"from":{"id":300},"message_thread_id":6,"text":"@yanineko привет"}}`)
+			if ordinary != 1 {
+				t.Fatalf("ordinary messages processed %d times", ordinary)
+			}
+			for n := 0; n < 12; n++ {
+				o, err := store.ImageByID(ctx, integrationBotID, id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if o.State.Final() {
+					break
+				}
+				if o.State == domain.ChargeUnknown || o.State == domain.RefundUnknown {
+					jobs.WorkerID = "restart"
+				}
+				if tc.name == "access restored" && (o.Failure == "forbidden" || o.State == domain.Paid) {
+					paused, err := store.ImagePaymentsPaused(ctx, integrationBotID)
+					if err != nil || paused != (o.State == domain.ChargeUnknown) {
+						t.Fatalf("state=%s failure=%s paused=%v err=%v", o.State, o.Failure, paused, err)
+					}
+				}
+				if tc.name == "throttled" && o.State == domain.Ready && o.Retries > 0 && o.NextAt.Sub(now) < 15*time.Second {
+					t.Fatalf("delivery retried after %v despite Telegram retry_after=15", o.NextAt.Sub(now))
+				}
+				if o.NextAt.After(now) {
+					now = o.NextAt
+				}
+				step()
+			}
+			o, err := store.ImageByID(ctx, integrationBotID, id)
+			if err != nil || o.State != tc.final || o.Prompt != "" {
+				t.Fatalf("final %s, expected %s, failure %s err %v", o.State, tc.final, o.Failure, err)
+			}
+			if o.State == domain.Sent && o.DeliveryID != 42 || o.State == domain.Refunded && o.Refund.OperationID != 4 {
+				t.Fatal("missing durable result")
+			}
+			var cleared bool
+			if err := db.QueryRow("SELECT jpeg IS NULL AND prompt='' FROM image_orders").Scan(&cleared); err != nil || !cleared {
+				t.Fatal("sensitive order data was retained", err)
+			}
+			api.mu.Lock()
+			defer api.mu.Unlock()
+			if !slices.Equal(api.events, tc.events) {
+				t.Fatalf("events %v want %v", api.events, tc.events)
+			}
+		})
+	}
+}

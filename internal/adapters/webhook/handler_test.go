@@ -172,6 +172,66 @@ func TestServeHTTPIgnoresUnsupportedAndUnaddressedUpdates(t *testing.T) {
 	}
 }
 
+func TestServeHTTPDispatchesImageCommandsBeforeConversationAndSkipsOtherUpdates(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	normalCalls := 0
+	handler := Handler{
+		Config: testConfig(),
+		ProcessImage: func(_ context.Context, update telegram.Update, _ string) (bool, error) {
+			calls++
+			return update.Message != nil && update.Message.Text == "/draw кот", nil
+		},
+		Process: func(_ context.Context, incoming domain.Incoming) error {
+			normalCalls++
+			if strings.HasPrefix(incoming.Text, "/draw") {
+				t.Error("image command entered the conversation processor")
+			}
+			return nil
+		},
+	}
+	request := authenticatedRequest(`{"update_id":81,"message":{"message_id":12,"chat":{"id":55,"type":"private"},"from":{"id":55,"is_bot":false},"text":"/draw кот","entities":[{"type":"bot_command","offset":0,"length":5}]}}`)
+	parsed, supported, parseErr := telegram.ParseUpdate(strings.NewReader(`{"update_id":81,"message":{"message_id":12,"chat":{"id":55,"type":"private"},"from":{"id":55,"is_bot":false},"text":"/draw кот","entities":[{"type":"bot_command","offset":0,"length":5}]}}`))
+	if parseErr != nil || !supported || !telegram.IsImageUpdate(parsed) {
+		t.Fatalf("image command parse = (%#v, %t, %v)", parsed, supported, parseErr)
+	}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || calls != 1 {
+		t.Fatalf("draw response = %d, ProcessImage calls = %d", response.Code, calls)
+	}
+
+	request = authenticatedRequest(messageJSON(82, "private", "обычный разговор", "", false, false))
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusOK || calls != 1 || normalCalls != 1 {
+		t.Fatalf("chat response = %d, ProcessImage calls = %d, normal calls = %d", response.Code, calls, normalCalls)
+	}
+}
+
+func TestServeHTTPDispatchesCallbackWithoutTopLevelMessage(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	handler := Handler{
+		Config: testConfig(),
+		ProcessImage: func(_ context.Context, update telegram.Update, _ string) (bool, error) {
+			calls++
+			if update.Message != nil || update.CallbackQuery == nil || update.CallbackQuery.From.ID != 55 {
+				t.Errorf("callback update = %#v", update)
+			}
+			return true, nil
+		},
+	}
+	body := `{"update_id":83,"callback_query":{"id":"query-1","from":{"id":55,"is_bot":false},"message":{"message_id":90,"date":1700000000,"chat":{"id":-1001,"type":"supergroup"},"message_thread_id":7,"from":{"id":123456789,"is_bot":true}},"data":"ynimg:abc:3:l"}}`
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, authenticatedRequest(body))
+	if response.Code != http.StatusOK || calls != 1 {
+		t.Fatalf("callback response = %d, ProcessImage calls = %d", response.Code, calls)
+	}
+}
+
 func TestServeHTTPDispatchesPrivateTextAndGroupMentionOrReply(t *testing.T) {
 	t.Parallel()
 

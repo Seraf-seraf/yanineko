@@ -22,6 +22,39 @@ func TestClassifyPreservesAuthorFromTelegramUpdate(t *testing.T) {
 	}
 }
 
+func TestParseUpdateRecognizesImageCallbackAndRejectsInlineForOrders(t *testing.T) {
+	t.Parallel()
+
+	body := `{"update_id":75,"callback_query":{"id":"query-1","from":{"id":55,"is_bot":false},"message":{"message_id":88,"date":1700000000,"chat":{"id":-11,"type":"supergroup"},"message_thread_id":9,"from":{"id":123456789,"is_bot":true}},"data":"ynimg:abc:3:p"}}`
+	update, ok, err := ParseUpdate(strings.NewReader(body))
+	if err != nil || !ok || update.CallbackQuery == nil || update.CallbackQuery.Message.ThreadID != 9 || !IsImageUpdate(update) {
+		t.Fatalf("ParseUpdate() = (%#v, %t, %v)", update, ok, err)
+	}
+	inline := `{"update_id":76,"callback_query":{"id":"query-2","from":{"id":55,"is_bot":false},"inline_message_id":"inline-1","data":"ynimg:abc:3:p"}}`
+	update, ok, err = ParseUpdate(strings.NewReader(inline))
+	if err != nil || ok || update.CallbackQuery == nil || IsImageUpdate(update) {
+		t.Fatalf("inline callback = (%#v, %t, %v)", update, ok, err)
+	}
+}
+
+func TestImageUpdatePredicatesOnlyMatchExactCommands(t *testing.T) {
+	t.Parallel()
+
+	for _, update := range []Update{
+		{Message: &Message{Text: "/about", Entities: []Entity{{Type: "bot_command", Length: 6}}}},
+		{Message: &Message{Text: "нарисуй кота"}},
+	} {
+		if IsImageUpdate(update) || IsImageOffer(update) {
+			t.Errorf("image predicate matched unrelated or malformed update %#v", update)
+		}
+	}
+	draw := Update{Message: &Message{Text: "/draw кот", Entities: []Entity{{Type: "bot_command", Offset: 0, Length: 5}}}}
+	status := Update{Message: &Message{Text: "/draw_status 123", Entities: []Entity{{Type: "bot_command", Offset: 0, Length: 12}}}}
+	if !IsImageUpdate(draw) || !IsImageOffer(draw) || !IsImageUpdate(status) || IsImageOffer(status) {
+		t.Fatal("draw/status predicates did not distinguish new order from status")
+	}
+}
+
 func TestClassifyAcceptsPrivateMediaAndGroupCaptionMention(t *testing.T) {
 	private := Update{ID: 1, Message: &Message{
 		ID: 2, Chat: Chat{ID: 3, Type: "private"}, From: &User{ID: 4},

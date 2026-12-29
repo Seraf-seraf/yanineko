@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/Seraf-seraf/yanineko/internal/adapters/telegram"
+	"github.com/Seraf-seraf/yanineko/internal/app"
+	"github.com/Seraf-seraf/yanineko/internal/config"
 )
 
 func TestNewLoggerUsesJSONInfoLevelAndServiceName(t *testing.T) {
@@ -28,5 +33,41 @@ func TestNewLoggerUsesJSONInfoLevelAndServiceName(t *testing.T) {
 	}
 	if slog.Default().Enabled(context.Background(), slog.LevelDebug) || !slog.Default().Enabled(context.Background(), slog.LevelInfo) {
 		t.Fatal("process default logger does not use the INFO threshold")
+	}
+}
+
+func TestImageHookDisabledAndEnabled(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		enabled   bool
+		wantOpens int
+	}{
+		{"disabled", false, 0}, {"enabled", true, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tg, err := telegram.NewClient("123456789:test", 123456789)
+			if err != nil {
+				t.Fatal(err)
+			}
+			opened := 0
+			config := config.Config{TelegramBotID: 123456789, ImageOrdersEnabled: test.enabled}
+			hook := imageUpdates(config, tg, func(context.Context) (app.ImageOrderStore, func(), error) {
+				opened++
+				return nil, nil, errors.New("test open")
+			})
+			update, _, err := telegram.ParseUpdate(strings.NewReader(`{"update_id":12,"message":{"message_id":1,"chat":{"type":"private","id":9},"from":{"id":9},"text":"/draw кот","entities":[{"type":"bot_command","offset":0,"length":5}]}}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			handled, err := hook(t.Context(), update, "")
+			if !handled || opened != test.wantOpens || (err != nil) != test.enabled {
+				t.Fatalf("handled=%t opened=%d err=%v", handled, opened, err)
+			}
+			update.Message.Text = "/draw_status 42"
+			update.Message.Entities[0].Length = len("/draw_status")
+			if handled, err = hook(t.Context(), update, ""); !handled || err == nil || opened != test.wantOpens+1 {
+				t.Fatal("status route unavailable")
+			}
+		})
 	}
 }

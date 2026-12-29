@@ -9,17 +9,19 @@ import (
 )
 
 type Config struct {
-	TelegramBotToken      string
-	TelegramBotID         int64
-	TelegramWebhookSecret string
-	OpenAIAPIKey          string
-	OpenAIModel           string
-	OpenAIReasoningEffort string
-	SystemPrompt          string
-	OpenAIBaseURL         string
-	TursoDatabaseURL      string
-	TursoAuthToken        string
-	DatabaseURL           string
+	ImageOrdersEnabled     bool
+	InvalidImageOrdersFlag bool
+	TelegramBotToken       string
+	TelegramBotID          int64
+	TelegramWebhookSecret  string
+	OpenAIAPIKey           string
+	OpenAIModel            string
+	OpenAIReasoningEffort  string
+	SystemPrompt           string
+	OpenAIBaseURL          string
+	TursoDatabaseURL       string
+	TursoAuthToken         string
+	DatabaseURL            string
 }
 
 const MaxSystemPromptBytes = 64 * 1024
@@ -40,6 +42,13 @@ func Load(getenv func(string) string) (Config, error) {
 		TursoDatabaseURL:      getenv("TURSO_DATABASE_URL"),
 		TursoAuthToken:        getenv("TURSO_AUTH_TOKEN"),
 		DatabaseURL:           getenv("DATABASE_URL"),
+	}
+	switch getenv("IMAGE_ORDERS_ENABLED") {
+	case "true":
+		config.ImageOrdersEnabled = true
+	case "", "false":
+	default:
+		config.InvalidImageOrdersFlag = true
 	}
 	if config.OpenAIModel == "" {
 		config.OpenAIModel = DefaultOpenAIModel
