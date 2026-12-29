@@ -398,12 +398,11 @@ func (c *Client) ShowOffer(ctx context.Context, order domain.ImageOrder) (int64,
 }
 
 func imageOfferText(order domain.ImageOrder) string {
-	text := fmt.Sprintf("Заказ №%s\n\nИтого %s BC, включая комиссию %s BC.\n\nСпишу деньги при выборе формата. Если не смогу выполнить заказ, верну всю сумму.\n\nВозврат не восстановит лимит списаний в BOTX.",
-		order.ID, domain.ImagePrice, order.Quote.Fee)
+	text := fmt.Sprintf("При выборе формата спишу %s BC. Из них %s BC — комиссия.", domain.ImagePrice, order.Quote.Fee)
 	if order.Key.ChatID < 0 {
-		text += "\n\nКартинку увидят все в чате."
+		text += " Картинку отправлю в эту группу."
 	}
-	return text
+	return text + "\n\nПри ошибке верну всю сумму. BOTX всё равно учтёт покупку в лимите.\n\nЗаказ №" + order.ID
 }
 
 func statusText(order domain.ImageOrder, privateRequest bool) string {

@@ -296,8 +296,8 @@ func TestShowOfferUsesVersionedButtonsAndThread(t *testing.T) {
 	}
 	if request.ChatID != order.Key.ChatID || request.MessageThreadID != order.Key.ThreadID ||
 		request.ReplyParameters.MessageID != order.SourceID || !strings.Contains(request.Text, "250 BC") ||
-		!strings.Contains(request.Text, "комиссию 1,24 BC") ||
-		!strings.Contains(request.Text, "все в чате") || request.ReplyMarkup == nil {
+		!strings.Contains(request.Text, "1,24 BC — комиссия") ||
+		!strings.Contains(request.Text, "в эту группу") || request.ReplyMarkup == nil {
 		t.Fatalf("offer request = %#v", request)
 	}
 	buttons := request.ReplyMarkup.InlineKeyboard
