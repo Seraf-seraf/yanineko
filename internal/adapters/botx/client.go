@@ -74,7 +74,7 @@ type apiOperation struct {
 }
 
 type apiWallet struct {
-	BotID          string `json:"botId"`
+	BotID          int64  `json:"botId,string"`
 	Username       string `json:"username"`
 	AvailableMinor string `json:"availableMinor"`
 	LockedMinor    string `json:"lockedMinor"`
@@ -100,11 +100,31 @@ type responseError struct {
 
 func (e responseError) Error() string { return e.code }
 
-func NewClient(baseURL, apiKey string, providerID int64) (*Client, error) {
+// Open binds the client to the wallet identified by the API key.
+func Open(ctx context.Context, baseURL, apiKey, telegramUsername string) (*Client, error) {
+	client, err := newClient(baseURL, apiKey)
+	if err != nil {
+		return nil, err
+	}
+	wallet, err := client.wallet(ctx)
+	if err != nil {
+		client.Close()
+		return nil, err
+	}
+	username := strings.TrimPrefix(strings.TrimSpace(telegramUsername), "@")
+	if username == "" || !strings.EqualFold(wallet.Username, username) {
+		client.Close()
+		return nil, errors.New("BOTX wallet identity does not match Telegram bot")
+	}
+	client.providerID = wallet.BotID
+	return client, nil
+}
+
+func newClient(baseURL, apiKey string) (*Client, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil || u == nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" ||
 		u.Opaque != "" || u.Path != apiPath || strings.TrimSpace(apiKey) != apiKey ||
-		apiKey == "" || strings.ContainsAny(apiKey, "\r\n") || providerID <= 0 {
+		apiKey == "" || strings.ContainsAny(apiKey, "\r\n") {
 		return nil, errors.New("invalid BOTX client configuration")
 	}
 	if u.Scheme != "https" && !(u.Scheme == "http" && isLoopback(u.Hostname())) {
@@ -122,10 +142,9 @@ func NewClient(baseURL, apiKey string, providerID int64) (*Client, error) {
 		},
 	}
 	return &Client{
-		baseURL:    strings.TrimRight(u.String(), "/"),
-		apiKey:     apiKey,
-		providerID: providerID,
-		http:       httpClient,
+		baseURL: strings.TrimRight(u.String(), "/"),
+		apiKey:  apiKey,
+		http:    httpClient,
 	}, nil
 }
 
@@ -144,18 +163,8 @@ func (c *Client) Close() error {
 	return nil
 }
 
-func (c *Client) VerifyBot(ctx context.Context, telegramUsername string) error {
-	wallet, err := c.wallet(ctx)
-	if err != nil {
-		return err
-	}
-	id, ok := positiveInt64(wallet.BotID)
-	wantUsername := strings.TrimPrefix(strings.TrimSpace(telegramUsername), "@")
-	if !ok || id != c.providerID || wantUsername == "" ||
-		!strings.EqualFold(wallet.Username, wantUsername) {
-		return errors.New("BOTX wallet identity does not match configured bot")
-	}
-	return nil
+func (c *Client) ProviderID() int64 {
+	return c.providerID
 }
 
 func (c *Client) Rate(ctx context.Context) (string, error) {
@@ -299,7 +308,7 @@ func (c *Client) Refund(ctx context.Context, order domain.ImageOrder, mode app.C
 		if err != nil {
 			return unknown(err)
 		}
-		if wallet.BotID != strconv.FormatInt(c.providerID, 10) ||
+		if wallet.BotID != c.providerID ||
 			!greaterOrEqual(wallet.AvailableMinor, strconv.FormatInt(int64(order.Quote.Amount), 10)) {
 			return app.PaymentResult{Status: app.PaymentRejected, Code: "insufficient_funds"}
 		}
@@ -458,7 +467,7 @@ func (c *Client) wallet(ctx context.Context) (apiWallet, error) {
 	if err := c.get(ctx, "/wallet", &wallet); err != nil {
 		return apiWallet{}, err
 	}
-	if !positiveID(wallet.BotID) || !nonnegativeInt64(wallet.AvailableMinor) ||
+	if wallet.BotID <= 0 || !nonnegativeInt64(wallet.AvailableMinor) ||
 		!nonnegativeInt64(wallet.LockedMinor) {
 		return apiWallet{}, responseError{code: "invalid_response"}
 	}

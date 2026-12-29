@@ -10,9 +10,8 @@ func TestLoadImageWorker(t *testing.T) {
 	delete(values, "SYSTEM_PROMPT")
 	delete(values, "TELEGRAM_WEBHOOK_SECRET")
 	values["BOTX_API_KEY"] = "test-worker-key"
-	values["BOTX_BOT_ID"] = "1"
 	cfg, err := LoadImageWorker(lookup(values))
-	if err != nil || cfg.TelegramBotID != 123456789 || cfg.BotxBotID != 1 || cfg.BotxBaseURL != "https://botx.charm-by-sylora.ru/api/bot/v1" {
+	if err != nil || cfg.TelegramBotID != 123456789 || cfg.BotxBaseURL != "https://botx.charm-by-sylora.ru/api/bot/v1" {
 		t.Fatal("valid worker settings rejected", err)
 	}
 	for _, test := range []struct{ name, value string }{
@@ -22,8 +21,6 @@ func TestLoadImageWorker(t *testing.T) {
 		{"TURSO_DATABASE_URL", "file:db"},
 		{"TURSO_AUTH_TOKEN", ""},
 		{"BOTX_API_KEY", ""},
-		{"BOTX_BOT_ID", "0"},
-		{"BOTX_BOT_ID", "x"},
 		{"BOTX_BASE_URL", "http://example.test/api/bot/v1"},
 		{"BOTX_BASE_URL", "https://secret@botx.test/api/bot/v1"},
 		{"BOTX_BASE_URL", "https://botx.test/wrong"},

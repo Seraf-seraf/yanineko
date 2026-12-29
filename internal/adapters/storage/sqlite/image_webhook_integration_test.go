@@ -77,7 +77,7 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	path := r.URL.Path
 	type object = map[string]any
 	quote := object{"amountMinor": "24876", "feeMinor": "124", "totalMinor": "25000", "rate": "0.5",
-		"sender": object{"kind": "user", "id": "2"}, "recipient": object{"kind": "bot", "id": "1"}, "initiator": "bot", "initiatorId": "1"}
+		"sender": object{"kind": "user", "id": "2"}, "recipient": object{"kind": "bot", "id": "87"}, "initiator": "bot", "initiatorId": "87"}
 	purchase := func() {
 		if h.declined {
 			send(object{"kind": "transfer", "status": "rejected", "requestId": h.purchaseKey, "code": "insufficient_funds"})
@@ -116,6 +116,8 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(object{"ok": true, "result": true})
 	case strings.HasSuffix(path, "/editMessageText"):
 		send(object{"ok": true, "result": object{"message_id": 25}})
+	case path == "/api/bot/v1/wallet":
+		send(object{"botId": "87", "username": "yanineko", "availableMinor": "0", "lockedMinor": "0"})
 	case path == "/api/bot/v1/rates":
 		send(object{"transfer": "0.5"})
 	case path == "/api/bot/v1/transfers":
@@ -123,7 +125,9 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
 			h.t.Error(err)
 		}
-		if cmd["amountMinor"] != "24876" || cmd["expectedRate"] != "0.5" || cmd["userTelegramId"] != "300" {
+		recipient, _ := cmd["recipient"].(object)
+		if recipient["kind"] != "bot" || recipient["id"] != "87" ||
+			cmd["amountMinor"] != "24876" || cmd["expectedRate"] != "0.5" || cmd["userTelegramId"] != "300" {
 			h.t.Error("incorrect terms")
 		}
 		key, _ := cmd["requestId"].(string)
@@ -302,17 +306,18 @@ func TestImageOrderEndToEnd(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			billing, err := botx.NewClient(server.URL+"/api/bot/v1", "test", 1)
+			billing, err := botx.Open(ctx, server.URL+"/api/bot/v1", "test", "yanineko")
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer billing.Close()
 			generator, err := openaiadapter.NewImageGenerator("test", server.URL+"/v1")
 			if err != nil {
 				t.Fatal(err)
 			}
 			now := time.Now().UTC().Truncate(time.Millisecond)
 			orders := app.ImageOrders{Store: store, BotID: integrationBotID, Now: func() time.Time { return now }}
-			jobs := app.ImageJobs{ImageOrders: orders, WorkerID: "first", ProviderID: 1, Generator: generator, Messenger: tg, Billing: billing}
+			jobs := app.ImageJobs{ImageOrders: orders, WorkerID: "first", ProviderID: billing.ProviderID(), Generator: generator, Messenger: tg, Billing: billing}
 			if tc.name == "late image" {
 				jobs.Generator = lateImage{generator, &now}
 			}

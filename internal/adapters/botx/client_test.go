@@ -17,17 +17,15 @@ func TestNewClientValidatesBotAPIOrigin(t *testing.T) {
 	tests := []struct {
 		name string
 		url  string
-		id   int64
 		ok   bool
 	}{
-		{"https", "https://botx.example/api/bot/v1", 1, true},
-		{"loopback", "http://127.0.0.1:8090/api/bot/v1", 1, true},
-		{"other http", "http://example.test/api/bot/v1", 1, false},
-		{"wrong path", "https://botx.example/api/v1", 1, false},
-		{"query", "https://botx.example/api/bot/v1?key=x", 1, false},
-		{"userinfo", "https://name:secret@botx.example/api/bot/v1", 1, false},
-		{"missing key", "https://botx.example/api/bot/v1", 1, false},
-		{"missing id", "https://botx.example/api/bot/v1", 0, false},
+		{"https", "https://botx.example/api/bot/v1", true},
+		{"loopback", "http://127.0.0.1:8090/api/bot/v1", true},
+		{"other http", "http://example.test/api/bot/v1", false},
+		{"wrong path", "https://botx.example/api/v1", false},
+		{"query", "https://botx.example/api/bot/v1?key=x", false},
+		{"userinfo", "https://name:secret@botx.example/api/bot/v1", false},
+		{"missing key", "https://botx.example/api/bot/v1", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -35,9 +33,9 @@ func TestNewClientValidatesBotAPIOrigin(t *testing.T) {
 			if tt.name == "missing key" {
 				key = ""
 			}
-			_, err := NewClient(tt.url, key, tt.id)
+			_, err := newClient(tt.url, key)
 			if (err == nil) != tt.ok {
-				t.Fatalf("NewClient() error = %v, want success %t", err, tt.ok)
+				t.Fatalf("newClient() error = %v, want success %t", err, tt.ok)
 			}
 		})
 	}
@@ -87,7 +85,7 @@ func TestPurchaseUsesOneDelegatedTransferAndNeverReadsWallet(t *testing.T) {
 	}
 }
 
-func TestVerifyBotChecksIdentityWithoutCheckingBalance(t *testing.T) {
+func TestOpenUsesWalletIDEvenWhenBalanceIsZero(t *testing.T) {
 	calls := 0
 	server := testServer(t, func(w http.ResponseWriter, r *http.Request) {
 		calls++
@@ -97,20 +95,18 @@ func TestVerifyBotChecksIdentityWithoutCheckingBalance(t *testing.T) {
 			return
 		}
 		writeJSON(w, map[string]string{
-			"botId": "1", "username": "yanineko_cat_bot", "availableMinor": "0",
+			"botId": "72", "username": "yanineko_cat_bot", "availableMinor": "0",
 			"lockedMinor": "0", "revision": "1",
 		})
 	})
 	defer server.Close()
-	client := newTestClient(t, server.URL)
-	if err := client.VerifyBot(context.Background(), "@yanineko_cat_bot"); err != nil {
+	client, err := Open(t.Context(), server.URL+apiPath, "test-bot-key", "@yanineko_cat_bot")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := client.VerifyBot(context.Background(), "another_bot"); err == nil {
-		t.Fatal("VerifyBot accepted a different Telegram bot")
-	}
-	if calls != 2 {
-		t.Fatalf("wallet calls = %d, want two identity lookups", calls)
+	defer client.Close()
+	if client.ProviderID() != 72 || calls != 1 {
+		t.Fatalf("provider ID = %d, wallet calls = %d", client.ProviderID(), calls)
 	}
 }
 
@@ -531,10 +527,11 @@ func testServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 
 func newTestClient(t *testing.T, origin string) *Client {
 	t.Helper()
-	client, err := NewClient(origin+"/api/bot/v1", "test-bot-key", 1)
+	client, err := newClient(origin+apiPath, "test-bot-key")
 	if err != nil {
 		t.Fatal(err)
 	}
+	client.providerID = paidOrder().ProviderID
 	t.Cleanup(func() { _ = client.Close() })
 	return client
 }

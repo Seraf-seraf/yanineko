@@ -3,8 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/Seraf-seraf/yanineko/internal/config"
 )
 
 func TestRunWorker(t *testing.T) {
@@ -47,31 +52,36 @@ func TestRunWorker(t *testing.T) {
 }
 
 func TestReadiness(t *testing.T) {
-	ok := func(context.Context) (string, error) { return "yanineko", nil }
-	bad := func(context.Context) (string, error) { return "", errors.New("wrong identity") }
-	verify := func(_ context.Context, name string) error {
-		if name != "yanineko" {
-			return errors.New("wrong name")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/bot/v1/wallet":
+			io.WriteString(w, `{"botId":"42","username":"yanineko","availableMinor":"0","lockedMinor":"0"}`)
+		case "/api/bot/v1/rates":
+			// A disabled transfer rate must not block recovery of paid orders.
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			t.Errorf("unexpected BOTX request %s", r.URL.Path)
+			http.NotFound(w, r)
 		}
-		return nil
+	}))
+	defer server.Close()
+	cfg := config.ImageWorker{BotxBaseURL: server.URL + "/api/bot/v1", BotxAPIKey: "test"}
+	unavailable := func(context.Context) (string, error) { return "", errors.New("unavailable") }
+	if _, err := openBilling(t.Context(), cfg, unavailable); err == nil {
+		t.Fatal("started without Telegram identity")
 	}
-	mismatch := func(context.Context, string) error { return errors.New("wrong bot") }
-	rate := func(context.Context) (string, error) { return "0.5", nil }
-	for _, check := range []struct {
-		tg      func(context.Context) (string, error)
-		bot     func(context.Context, string) error
-		allowed bool
-	}{
-		{ok, verify, true}, {bad, verify, false}, {ok, mismatch, false},
-	} {
-		if err := checkIdentity(t.Context(), check.tg, check.bot, rate); (err == nil) != check.allowed {
-			t.Fatal(err)
-		}
+	other := func(context.Context) (string, error) { return "other_bot", nil }
+	if _, err := openBilling(t.Context(), cfg, other); err == nil {
+		t.Fatal("accepted a BOTX key for another bot")
 	}
-	// Disabling new prices cannot disable recovery of paid orders.
-	noRate := func(context.Context) (string, error) { return "", errors.New("rate disabled") }
-	if err := checkIdentity(t.Context(), ok, verify, noRate); err != nil {
+	getMe := func(context.Context) (string, error) { return "yanineko", nil }
+	billing, err := openBilling(t.Context(), cfg, getMe)
+	if err != nil {
 		t.Fatal(err)
+	}
+	defer billing.Close()
+	if billing.ProviderID() != 42 {
+		t.Fatalf("provider ID = %d, want 42", billing.ProviderID())
 	}
 }
 

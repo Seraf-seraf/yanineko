@@ -37,19 +37,15 @@ func start(ctx context.Context, getenv func(string) string) error {
 	if err != nil {
 		return errors.New("telegram_configuration")
 	}
-	billing, err := botx.NewClient(c.BotxBaseURL, c.BotxAPIKey, c.BotxBotID)
-	if err != nil {
-		return errors.New("botx_configuration")
-	}
-	defer billing.Close()
 	generator, err := openaiadapter.NewImageGenerator(c.OpenAIAPIKey, c.OpenAIBaseURL)
 	if err != nil {
 		return errors.New("image_configuration")
 	}
-	err = checkIdentity(ctx, tg.GetMe, billing.VerifyBot, billing.Rate)
+	billing, err := openBilling(ctx, c, tg.GetMe)
 	if err != nil {
 		return err
 	}
+	defer billing.Close()
 	store, err := sqlite.Open(ctx, c.TursoDatabaseURL, c.TursoAuthToken)
 	if err != nil {
 		return errors.New("storage_unavailable")
@@ -58,7 +54,7 @@ func start(ctx context.Context, getenv func(string) string) error {
 	jobs := app.ImageJobs{
 		ImageOrders: app.ImageOrders{Store: store, BotID: c.TelegramBotID},
 		WorkerID:    rand.Text(),
-		ProviderID:  c.BotxBotID,
+		ProviderID:  billing.ProviderID(),
 		Billing:     billing,
 		Generator:   generator,
 		Messenger:   tg,
@@ -67,21 +63,22 @@ func start(ctx context.Context, getenv func(string) string) error {
 	return nil
 }
 
-func checkIdentity(ctx context.Context, telegramCheck func(context.Context) (string, error), botCheck func(context.Context, string) error, rate func(context.Context) (string, error)) error {
+func openBilling(ctx context.Context, c config.ImageWorker, getMe func(context.Context) (string, error)) (*botx.Client, error) {
 	ctx, cancel := context.WithTimeout(ctx, app.TelegramImageTimeout+2*app.BillingTimeout)
 	defer cancel()
-	username, err := telegramCheck(ctx)
+	username, err := getMe(ctx)
 	if err != nil {
-		return errors.New("telegram_identity_unavailable")
+		return nil, errors.New("telegram_identity_unavailable")
 	}
-	if err := botCheck(ctx, username); err != nil {
-		return errors.New("botx_identity_unavailable")
+	billing, err := botx.Open(ctx, c.BotxBaseURL, c.BotxAPIKey, username)
+	if err != nil {
+		return nil, errors.New("botx_identity_unavailable")
 	}
-	pct, err := rate(ctx)
+	pct, err := billing.Rate(ctx)
 	if _, priceErr := domain.QuoteForTotal(pct); err != nil || priceErr != nil {
 		slog.WarnContext(ctx, "new image orders unavailable", "code", "price_unavailable")
 	}
-	return nil
+	return billing, nil
 }
 
 func run(ctx context.Context, next func(context.Context) (bool, error), wait func(context.Context, time.Duration)) {

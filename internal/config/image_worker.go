@@ -3,7 +3,6 @@ package config
 import (
 	"errors"
 	"net/url"
-	"strconv"
 	"strings"
 )
 
@@ -15,7 +14,6 @@ type ImageWorker struct {
 	TursoDatabaseURL, TursoAuthToken string
 	OpenAIAPIKey, OpenAIBaseURL      string
 	BotxAPIKey, BotxBaseURL          string
-	BotxBotID                        int64
 }
 
 // LoadImageWorker never reads chat instructions, webhook secrets, or the feature flag.
@@ -48,11 +46,6 @@ func LoadImageWorker(getenv func(string) string) (ImageWorker, error) {
 	if c.BotxBaseURL == "" {
 		c.BotxBaseURL = defaultBotxAPI
 	}
-	botID, err := strconv.ParseInt(getenv("BOTX_BOT_ID"), 10, 64)
-	if err != nil || botID <= 0 || strconv.FormatInt(botID, 10) != getenv("BOTX_BOT_ID") {
-		return ImageWorker{}, errors.New("invalid BOTX_BOT_ID")
-	}
-	c.BotxBotID = botID
 	if !validSingleLineValue(c.BotxAPIKey) || len(c.BotxAPIKey) > maxTokenBytes {
 		return ImageWorker{}, errors.New("invalid BOTX_API_KEY")
 	}
