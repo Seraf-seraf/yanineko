@@ -16,6 +16,7 @@ import (
 	"github.com/Seraf-seraf/yanineko/internal/config"
 	"github.com/Seraf-seraf/yanineko/internal/domain"
 	"github.com/Seraf-seraf/yanineko/internal/knowledge"
+	"github.com/Seraf-seraf/yanineko/internal/observability"
 )
 
 func init() {
@@ -94,10 +95,12 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 func imageUpdates(cfg config.Config, client *telegram.Client, open func(context.Context) (app.ImageOrderStore, func(), error)) func(context.Context, telegram.Update, string) (bool, error) {
 	return func(ctx context.Context, update telegram.Update, username string) (bool, error) {
 		if !cfg.ImageOrdersEnabled && telegram.IsImageOffer(update) {
+			observability.Start(ctx, update.ID, "image_command").Outcome(ctx, "ignored", "reason", "orders_disabled")
 			return true, nil
 		}
 		store, closeStore, err := open(ctx)
 		if err != nil {
+			observability.Start(ctx, update.ID, "image_command").Fail(ctx, "storage_open_failed")
 			return true, err
 		}
 		defer closeStore()

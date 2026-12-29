@@ -3,12 +3,14 @@ package sqlite
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/url"
 	"strings"
 	"time"
@@ -24,6 +26,7 @@ const cleanupBatchSize = 100
 const earlierPendingScanLimit = 100
 const processedUpdateRetention = 90 * 24 * time.Hour
 const microsecondsPerDay = 24 * 60 * 60 * 1_000_000
+const hostFingerprintBytes = 8
 
 var ErrDatabaseConfiguration = errors.New("invalid SQLite configuration")
 var ErrDatabaseUnavailable = errors.New("SQLite database unavailable")
@@ -37,7 +40,8 @@ var ErrUpdateNotFound = errors.New("Telegram update not found")
 var migrationFS embed.FS
 
 type Store struct {
-	db *sql.DB
+	db              *sql.DB
+	schemaCreatedAt string
 }
 
 type transaction struct {
@@ -92,6 +96,11 @@ func Open(ctx context.Context, databaseURL string, authToken string) (*Store, er
 		db.Close()
 		return nil, err
 	}
+	// Match webhook and worker connections without logging the database URL or credentials.
+	endpoint, _ := url.Parse(databaseURL)
+	host := sha256.Sum256([]byte(endpoint.Host))
+	slog.InfoContext(ctx, "Turso ready", "phase", "storage_open",
+		"host_hash", hex.EncodeToString(host[:hostFingerprintBytes]), "schema_created_utc", store.schemaCreatedAt)
 	return store, nil
 }
 
@@ -180,12 +189,16 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	for version, name := range []string{"migrations/001_initial.sql", "migrations/002_model_contexts.sql", "migrations/003_archive_order.sql", "migrations/004_authors.sql", "migrations/005_image_orders.sql"} {
 		migrationVersion := version + 1
-		var applied int64
-		if err := tx.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS (SELECT 1 FROM yanineko_schema_migrations WHERE version = ?) THEN 1 ELSE 0 END`, migrationVersion).Scan(&applied); err != nil {
-			return databaseError(ctx, err, ErrSchemaMigration)
-		}
-		if applied != 0 {
+		var appliedAt string
+		err := tx.QueryRowContext(ctx, `SELECT datetime(applied_at) FROM yanineko_schema_migrations WHERE version = ?`, migrationVersion).Scan(&appliedAt)
+		if err == nil {
+			if version == 0 {
+				s.schemaCreatedAt = appliedAt
+			}
 			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return databaseError(ctx, err, ErrSchemaMigration)
 		}
 		script, err := migrationFS.ReadFile(name)
 		if err != nil {

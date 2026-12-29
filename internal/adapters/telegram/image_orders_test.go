@@ -9,6 +9,7 @@ import (
 	"image/color"
 	"image/jpeg"
 	"io"
+	"log/slog"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -66,7 +67,10 @@ func (s *imageOrderStore) ImagePaymentsPaused(context.Context, int64) (bool, err
 }
 
 func TestProcessImageCreatesPrivateDraftAndConsumesUnaddressedGroupCommand(t *testing.T) {
-	t.Parallel()
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
 
 	store := &imageOrderStore{}
 	orders := app.ImageOrders{Store: store, BotID: testBotID, Now: func() time.Time { return time.Unix(100, 0) }}
@@ -86,6 +90,11 @@ func TestProcessImageCreatesPrivateDraftAndConsumesUnaddressedGroupCommand(t *te
 		store.order.Prompt != "Кошка на крыше" || store.order.State != domain.Draft {
 		t.Fatalf("stored order = %#v", store.order)
 	}
+	if !strings.Contains(logs.String(), `"outcome":"stored"`) || !strings.Contains(logs.String(), store.order.ID) ||
+		strings.Contains(logs.String(), store.order.Prompt) || strings.Contains(logs.String(), private.Message.From.Username) {
+		t.Fatalf("unexpected order log: %s", logs.String())
+	}
+	logs.Reset()
 
 	group := Update{ID: 12, Message: &Message{
 		ID: 23, Chat: Chat{ID: -1001, Type: "supergroup"}, From: &User{ID: 77},
@@ -94,6 +103,9 @@ func TestProcessImageCreatesPrivateDraftAndConsumesUnaddressedGroupCommand(t *te
 	handled, err = client.ProcessImage(context.Background(), group, "yani_neko_bot", orders, true)
 	if err != nil || !handled || store.createCount != 1 {
 		t.Fatalf("unaddressed group command = (%t, %v), created %d orders", handled, err, store.createCount)
+	}
+	if !strings.Contains(logs.String(), `"reason":"group_command_not_addressed"`) || strings.Contains(logs.String(), "без обращения") {
+		t.Fatalf("unexpected group log: %s", logs.String())
 	}
 	group.ID++
 	group.Message.ID++

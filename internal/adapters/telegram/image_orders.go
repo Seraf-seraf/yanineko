@@ -14,6 +14,7 @@ import (
 
 	"github.com/Seraf-seraf/yanineko/internal/app"
 	"github.com/Seraf-seraf/yanineko/internal/domain"
+	"github.com/Seraf-seraf/yanineko/internal/observability"
 )
 
 const imageCallbackPrefix = "ynimg:"
@@ -96,32 +97,39 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 
 	message := update.Message
 	command, target, args, _ := imageCommand(message)
-	if target != "" && !strings.EqualFold(target, username) {
+	stage := observability.Start(ctx, update.ID, "image_command")
+	ignore := func(reason string) (bool, error) {
+		stage.Outcome(ctx, "ignored", "reason", reason)
 		return true, nil
+	}
+	if target != "" && !strings.EqualFold(target, username) {
+		return ignore("command_for_other_bot")
 	}
 	if message.From == nil || message.From.IsBot || message.SenderChat != nil {
-		return true, nil
+		return ignore("ineligible_sender")
 	}
 	if !eligibleImageChat(message) {
-		return true, nil
+		return ignore("unsupported_chat_type")
 	}
 	if message.Chat.Type != "private" && target == "" {
 		if at := textMentionIndex(args, username); at >= 0 {
 			args = strings.TrimSpace(strings.TrimSpace(args[:at]) + " " + strings.TrimSpace(args[at+1+len(username):]))
 		} else if !isReplyToBot(message, c.expectedBotID) {
-			return true, nil
+			return ignore("group_command_not_addressed")
 		}
 	}
 
 	switch strings.ToLower(command) {
 	case "draw":
 		if !enabled {
-			return true, nil
+			return ignore("orders_disabled")
 		}
 		if message.Caption != "" || hasMedia(message) {
+			stage.Outcome(ctx, "rejected", "reason", "attachment")
 			return true, c.sendImageReply(ctx, message, "В команде /draw нельзя прикреплять файлы. Отправьте описание без вложений.")
 		}
 		if strings.TrimSpace(args) == "" {
+			stage.Outcome(ctx, "rejected", "reason", "missing_prompt")
 			return true, c.sendImageReply(ctx, message, "Что нарисовать? Например, /draw Кошка на крыше")
 		}
 		incoming := domain.Incoming{
@@ -133,14 +141,19 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 			Author: &domain.Author{ID: message.From.ID, Username: message.From.Username,
 				Name: strings.TrimSpace(message.From.FirstName + " " + message.From.LastName)},
 		}
-		if _, err := orders.Offer(ctx, incoming); err != nil {
+		order, err := orders.Offer(ctx, incoming)
+		if err != nil {
 			if errors.Is(err, app.ErrActiveOrder) {
+				stage.Outcome(ctx, "rejected", "reason", "active_order")
 				return true, c.sendImageReply(ctx, message, "У вас уже есть незавершённый заказ. Проверьте его командой /draw_status НОМЕР.")
 			}
+			stage.Fail(ctx, "offer_failed")
 			return true, err
 		}
+		stage.Outcome(ctx, "stored", "order_id", order.ID, "state", order.State)
 		return true, nil
 	case "draw_status":
+		stage.Outcome(ctx, "status_requested")
 		orderID := strings.TrimSpace(args)
 		if orderID == "" || strings.ContainsAny(orderID, " \t\r\n") {
 			return true, c.sendImageReply(ctx, message, "Укажите номер заказа: /draw_status НОМЕР")
@@ -346,12 +359,21 @@ func (c *Client) ShowOffer(ctx context.Context, order domain.ImageOrder) (int64,
 		request.MessageThreadID = order.Key.ThreadID
 	}
 	var result sentMessage
+	stage := observability.Start(ctx, order.UpdateID, "image_card")
 	if err := c.call(ctx, "sendMessage", request, &result); err != nil {
+		var status apiStatusError
+		if errors.As(err, &status) {
+			stage.Fail(ctx, "telegram_api", "http_status", status.statusCode)
+		} else {
+			stage.Fail(ctx, "telegram_send_failed")
+		}
 		return 0, err
 	}
 	if result.MessageID <= 0 {
+		stage.Fail(ctx, "telegram_invalid_response")
 		return 0, ErrTelegramResponse
 	}
+	stage.Complete(ctx, "state", order.State)
 	return result.MessageID, nil
 }
 
