@@ -1,0 +1,21 @@
+[Unit]
+Description=Обработка заказов на изображения Yani Neko
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+EnvironmentFile=/etc/yanineko/imageworker.env
+ExecStart=/usr/local/bin/yanineko-imageworker
+Restart=on-failure
+RestartSec=30s
+TimeoutStopSec=30s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
