@@ -178,7 +178,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		)`); err != nil {
 		return databaseError(ctx, err, ErrSchemaMigration)
 	}
-	for version, name := range []string{"migrations/001_initial.sql", "migrations/002_model_contexts.sql", "migrations/003_archive_order.sql", "migrations/004_authors.sql"} {
+	for version, name := range []string{"migrations/001_initial.sql", "migrations/002_model_contexts.sql", "migrations/003_archive_order.sql", "migrations/004_authors.sql", "migrations/005_image_orders.sql"} {
 		migrationVersion := version + 1
 		var applied int64
 		if err := tx.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS (SELECT 1 FROM yanineko_schema_migrations WHERE version = ?) THEN 1 ELSE 0 END`, migrationVersion).Scan(&applied); err != nil {
