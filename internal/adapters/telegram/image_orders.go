@@ -227,14 +227,16 @@ func (c *Client) processImageCallback(ctx context.Context, update Update, orders
 		Version:  callback.version,
 	}
 	if (callback.action == 'l' || callback.action == 'p') && !enabled {
-		stage.Outcome(ctx, "ignored", "reason", "orders_disabled")
 		_, err := orders.Status(ctx, callback.orderID, query.From.ID, action.Key)
 		switch {
 		case errors.Is(err, app.ErrForeignOrder), errors.Is(err, app.ErrOrderNotFound):
+			stage.Outcome(ctx, "rejected", "reason", "foreign_order")
 			_ = c.answerCallback(ctx, query.ID, "Это чужой заказ.", true)
 		case err != nil:
+			stage.Fail(ctx, "status_unavailable")
 			return err
 		default:
+			stage.Outcome(ctx, "ignored", "reason", "orders_disabled")
 			_ = c.answerCallback(ctx, query.ID, "Генерация изображений сейчас недоступна.", true)
 		}
 		return nil
