@@ -32,6 +32,12 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, errors.New("environment reader is required")
 	}
 
+	// Vercel can point TURSO_* at a deployment branch. Select the shared
+	// credentials as a pair so a missing value cannot mix two databases.
+	urlKey, tokenKey := "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN"
+	if getenv("YANINEKO_DB_URL") != "" || getenv("YANINEKO_DB_TOKEN") != "" {
+		urlKey, tokenKey = "YANINEKO_DB_URL", "YANINEKO_DB_TOKEN"
+	}
 	config := Config{
 		TelegramBotToken:      getenv("TELEGRAM_BOT_TOKEN"),
 		TelegramWebhookSecret: getenv("TELEGRAM_WEBHOOK_SECRET"),
@@ -39,8 +45,8 @@ func Load(getenv func(string) string) (Config, error) {
 		OpenAIModel:           getenv("OPENAI_MODEL"),
 		OpenAIReasoningEffort: getenv("OPENAI_REASONING_EFFORT"),
 		OpenAIBaseURL:         getenv("OPENAI_BASE_URL"),
-		TursoDatabaseURL:      getenv("TURSO_DATABASE_URL"),
-		TursoAuthToken:        getenv("TURSO_AUTH_TOKEN"),
+		TursoDatabaseURL:      getenv(urlKey),
+		TursoAuthToken:        getenv(tokenKey),
 		DatabaseURL:           getenv("DATABASE_URL"),
 	}
 	switch getenv("IMAGE_ORDERS_ENABLED") {
@@ -83,10 +89,10 @@ func Load(getenv func(string) string) (Config, error) {
 		return Config{}, errors.New("invalid OPENAI_BASE_URL")
 	}
 	if !validTursoURL(config.TursoDatabaseURL) {
-		return Config{}, errors.New("invalid TURSO_DATABASE_URL")
+		return Config{}, errors.New("invalid " + urlKey)
 	}
 	if !validSingleLineValue(config.TursoAuthToken) || len(config.TursoAuthToken) > 4096 {
-		return Config{}, errors.New("invalid TURSO_AUTH_TOKEN")
+		return Config{}, errors.New("invalid " + tokenKey)
 	}
 	if config.DatabaseURL != "" && !validDatabaseURL(config.DatabaseURL) {
 		return Config{}, errors.New("invalid DATABASE_URL")

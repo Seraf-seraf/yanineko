@@ -40,8 +40,7 @@ var ErrUpdateNotFound = errors.New("Telegram update not found")
 var migrationFS embed.FS
 
 type Store struct {
-	db              *sql.DB
-	schemaCreatedAt string
+	db *sql.DB
 }
 
 type transaction struct {
@@ -99,8 +98,7 @@ func Open(ctx context.Context, databaseURL string, authToken string) (*Store, er
 	// Match webhook and worker connections without logging the database URL or credentials.
 	endpoint, _ := url.Parse(databaseURL)
 	host := sha256.Sum256([]byte(endpoint.Host))
-	slog.InfoContext(ctx, "Turso ready", "phase", "storage_open",
-		"host_hash", hex.EncodeToString(host[:hostFingerprintBytes]), "schema_created_utc", store.schemaCreatedAt)
+	slog.InfoContext(ctx, "Turso ready", "phase", "storage_open", "host_hash", hex.EncodeToString(host[:hostFingerprintBytes]))
 	return store, nil
 }
 
@@ -189,16 +187,12 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	for version, name := range []string{"migrations/001_initial.sql", "migrations/002_model_contexts.sql", "migrations/003_archive_order.sql", "migrations/004_authors.sql", "migrations/005_image_orders.sql"} {
 		migrationVersion := version + 1
-		var appliedAt string
-		err := tx.QueryRowContext(ctx, `SELECT datetime(applied_at) FROM yanineko_schema_migrations WHERE version = ?`, migrationVersion).Scan(&appliedAt)
-		if err == nil {
-			if version == 0 {
-				s.schemaCreatedAt = appliedAt
-			}
-			continue
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		var applied int64
+		if err := tx.QueryRowContext(ctx, `SELECT CASE WHEN EXISTS (SELECT 1 FROM yanineko_schema_migrations WHERE version = ?) THEN 1 ELSE 0 END`, migrationVersion).Scan(&applied); err != nil {
 			return databaseError(ctx, err, ErrSchemaMigration)
+		}
+		if applied != 0 {
+			continue
 		}
 		script, err := migrationFS.ReadFile(name)
 		if err != nil {

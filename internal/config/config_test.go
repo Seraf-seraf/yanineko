@@ -136,6 +136,23 @@ func lookup(values map[string]string) func(string) string {
 	return func(key string) string { return values[key] }
 }
 
+func TestWebhookUsesSharedDatabaseInsteadOfDeploymentBranch(t *testing.T) {
+	values := validValues()
+	values["YANINEKO_DB_URL"] = "libsql://shared.turso.io"
+	values["YANINEKO_DB_TOKEN"] = "shared-token"
+	cfg, err := Load(lookup(values))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.TursoDatabaseURL != values["YANINEKO_DB_URL"] || cfg.TursoAuthToken != values["YANINEKO_DB_TOKEN"] {
+		t.Fatal("webhook did not select the shared database credentials")
+	}
+	delete(values, "YANINEKO_DB_TOKEN")
+	if _, err := Load(lookup(values)); err == nil {
+		t.Fatal("webhook mixed the shared URL with a deployment token")
+	}
+}
+
 func TestImageOrdersFlag(t *testing.T) {
 	for _, value := range []string{"", "false", "true", "1", "TRUE", " true ", "maybe"} {
 		v := validValues()
