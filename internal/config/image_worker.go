@@ -36,7 +36,6 @@ func LoadImageWorker(getenv func(string) string) (ImageWorker, error) {
 		return ImageWorker{}, err
 	}
 	c.TelegramBotID = id
-	const maxTokenBytes = 4096
 	if !validTursoURL(c.TursoDatabaseURL) || !validSingleLineValue(c.TursoAuthToken) || len(c.TursoAuthToken) > maxTokenBytes {
 		return ImageWorker{}, errors.New("invalid Turso settings")
 	}

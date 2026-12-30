@@ -18,6 +18,9 @@ func TestLoadAcceptsValidConfigurationAndPreservesMultilinePrompt(t *testing.T) 
 	if config.TelegramBotID != 123456789 {
 		t.Fatalf("TelegramBotID = %d, want 123456789", config.TelegramBotID)
 	}
+	if config.TursoDatabaseURL != values["TURSO_DATABASE_URL"] || config.TursoAuthToken != values["TURSO_AUTH_TOKEN"] {
+		t.Fatal("webhook did not use the configured Turso database")
+	}
 	if config.SystemPrompt != values["SYSTEM_PROMPT"] {
 		t.Fatalf("SystemPrompt = %q, want exact multiline value", config.SystemPrompt)
 	}
@@ -134,23 +137,6 @@ func validValues() map[string]string {
 
 func lookup(values map[string]string) func(string) string {
 	return func(key string) string { return values[key] }
-}
-
-func TestWebhookUsesSharedDatabaseInsteadOfDeploymentBranch(t *testing.T) {
-	values := validValues()
-	values["YANINEKO_DB_URL"] = "libsql://shared.turso.io"
-	values["YANINEKO_DB_TOKEN"] = "shared-token"
-	cfg, err := Load(lookup(values))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.TursoDatabaseURL != values["YANINEKO_DB_URL"] || cfg.TursoAuthToken != values["YANINEKO_DB_TOKEN"] {
-		t.Fatal("webhook did not select the shared database credentials")
-	}
-	delete(values, "YANINEKO_DB_TOKEN")
-	if _, err := Load(lookup(values)); err == nil {
-		t.Fatal("webhook mixed the shared URL with a deployment token")
-	}
 }
 
 func TestImageOrdersFlag(t *testing.T) {
