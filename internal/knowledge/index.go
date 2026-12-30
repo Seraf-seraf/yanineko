@@ -53,9 +53,13 @@ func (i *Index) search(ctx context.Context, query string) (string, []match, erro
 	if len(queryTokens) == 0 {
 		return "", nil, ErrInvalidQuery
 	}
+	scores := make(map[string]int, len(i.items))
+	for _, item := range i.items {
+		scores[item.ID] = relevance(queryText, queryTokens, item)
+	}
 	matches := make([]match, 0, len(i.items))
 	for _, item := range i.items {
-		score := relevance(queryText, queryTokens, item)
+		score := max(scores[item.ID], scores[item.Of])
 		if score >= minimumResultScore {
 			matches = append(matches, match{fact: item, score: score})
 		}

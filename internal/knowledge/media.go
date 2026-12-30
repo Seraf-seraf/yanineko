@@ -25,21 +25,28 @@ func validateAssets(files fs.FS, item fact) error {
 		}
 		return nil
 	}
-	if item.Kind == "image" {
+	switch item.Kind {
+	case "text":
+		return nil
+	case "image":
 		return check(item.Asset)
-	}
-	if item.Kind == "video" {
-		sort.SliceStable(item.Frames, func(i, j int) bool { return item.Frames[i].AtMS < item.Frames[j].AtMS })
+	case "video":
+		if len(item.Frames) == 0 {
+			return fmt.Errorf("missing frames for %q", item.ID)
+		}
 		for _, f := range item.Frames {
-			if f.AtMS < 0 {
-				return fmt.Errorf("negative frame time for %q", item.ID)
+			if f.AtMS == nil || *f.AtMS < 0 {
+				return fmt.Errorf("missing or invalid frame time for %q", item.ID)
 			}
 			if err := check(f.Asset); err != nil {
 				return err
 			}
 		}
+		sort.SliceStable(item.Frames, func(i, j int) bool { return *item.Frames[i].AtMS < *item.Frames[j].AtMS })
+		return nil
+	default:
+		return fmt.Errorf("unknown kind %q for %q", item.Kind, item.ID)
 	}
-	return nil
 }
 
 func (i *Index) Lookup(ctx context.Context, query string) (domain.ToolOutput, error) {
@@ -73,7 +80,7 @@ func (i *Index) Lookup(ctx context.Context, query string) (domain.ToolOutput, er
 			attach(item.Asset, item.ID)
 		case "video":
 			for _, frame := range item.Frames {
-				attach(frame.Asset, fmt.Sprintf("%s · %d мс", item.ID, frame.AtMS))
+				attach(frame.Asset, fmt.Sprintf("%s · %d мс", item.ID, *frame.AtMS))
 			}
 		}
 	}

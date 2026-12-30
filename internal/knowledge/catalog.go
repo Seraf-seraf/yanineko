@@ -33,7 +33,7 @@ type fact struct {
 }
 
 type frame struct {
-	AtMS  int    `json:"at_ms"`
+	AtMS  *int   `json:"at_ms"`
 	Asset string `json:"asset"`
 }
 
@@ -111,19 +111,6 @@ func buildIndex(files fs.FS, role profile) (*Index, error) {
 		}
 		if err := validateAssets(files, *item); err != nil {
 			return nil, err
-		}
-		switch item.Kind {
-		case "text":
-		case "image":
-			if item.Asset == "" {
-				return nil, fmt.Errorf("missing image for %q", item.ID)
-			}
-		case "video":
-			if len(item.Frames) == 0 {
-				return nil, fmt.Errorf("missing frames for %q", item.ID)
-			}
-		default:
-			return nil, fmt.Errorf("unknown kind %q for %q", item.Kind, item.ID)
 		}
 	}
 	return &Index{files: files, items: role.Facts, persona: domain.Persona{ID: role.ID, SelfID: self.ID, Subject: self.Subject, Aliases: self.Aliases, Summary: self.Summary}}, nil
