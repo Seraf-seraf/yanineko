@@ -83,11 +83,8 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 				Store:          store,
 				Responder:      responder,
 				MediaDescriber: responder,
-				Tools: []app.Tool{app.MemoryTool(func(ctx context.Context, q string) (domain.ToolOutput, error) {
-					text, err := memory.Search(ctx, q)
-					return domain.ToolOutput{Text: text}, err
-				})},
-				Messenger: telegramClient,
+				Tools:          []app.Tool{app.MemoryTool(memory.Lookup)},
+				Messenger:      telegramClient,
 			}
 			return service.Handle(ctx, incoming)
 		},

@@ -17,7 +17,7 @@ const minimumResultScore = 4
 const maxQueryLength = 1000
 const maxQueryBytes = 4096
 
-//go:embed canon.json
+//go:embed canon.json media
 var corpus embed.FS
 
 var ErrInvalidQuery = errors.New("invalid world-memory query")
@@ -32,20 +32,26 @@ type result struct {
 }
 
 func (i *Index) Search(ctx context.Context, query string) (string, error) {
+	text, _, err := i.search(ctx, query)
+	return text, err
+}
+
+type match struct {
+	fact
+	score int
+}
+
+func (i *Index) search(ctx context.Context, query string) (string, []match, error) {
 	if i == nil || len(i.items) == 0 || strings.TrimSpace(query) == "" || len(query) > maxQueryBytes || utf8.RuneCountInString(query) > maxQueryLength || strings.ContainsRune(query, '\x00') {
-		return "", ErrInvalidQuery
+		return "", nil, ErrInvalidQuery
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	queryText := normalize(query)
 	queryTokens := tokens(queryText)
 	if len(queryTokens) == 0 {
-		return "", ErrInvalidQuery
-	}
-	type match struct {
-		fact  fact
-		score int
+		return "", nil, ErrInvalidQuery
 	}
 	matches := make([]match, 0, len(i.items))
 	for _, item := range i.items {
@@ -71,14 +77,14 @@ func (i *Index) Search(ctx context.Context, query string) (string, error) {
 			Facts []result `json:"facts"`
 		}{query, results})
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if len(data) <= maxResultBytes {
-			return string(data), nil
+			return string(data), matches[:len(results)], nil
 		}
 		results = results[:len(results)-1]
 	}
-	return `{"query":` + quote(query) + `,"facts":[],"message":"В локальной базе точного факта нет."}`, nil
+	return `{"query":` + quote(query) + `,"facts":[],"message":"В локальной базе точного факта нет."}`, nil, nil
 }
 
 func relevance(query string, queryTokens []string, item fact) int {

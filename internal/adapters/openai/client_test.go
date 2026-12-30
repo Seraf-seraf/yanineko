@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"github.com/openai/openai-go/v3/responses"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -642,4 +643,58 @@ func writeTokenCount(w http.ResponseWriter, tokens int64) {
 func writeResponse(w http.ResponseWriter, response string) {
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(response))
+}
+
+func TestRespondKeepsToolImagesOnlyForCurrentTurn(t *testing.T) {
+	var responsesSeen atomic.Int64
+	var counts atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/responses/input_tokens"):
+			if counts.Add(1) == 2 {
+				writeTokenCount(w, 240000)
+				return
+			}
+			writeTokenCount(w, 100)
+		case strings.HasSuffix(r.URL.Path, "/responses/compact"):
+			if bytes.Contains(body, []byte("data:image")) {
+				t.Error("compacted temporary file")
+			}
+			writeResponse(w, `{"id":"summary","object":"response.compaction","output":[{"type":"compaction","encrypted_content":"opaque"}]}`)
+		case strings.HasSuffix(r.URL.Path, "/responses"):
+			if responsesSeen.Add(1) == 1 {
+				writeResponse(w, `{"status":"completed","output":[{"type":"function_call","name":"read_material","call_id":"ref-1","arguments":"{}"}]}`)
+				return
+			}
+			for _, marker := range []string{"ref-1", "data:image/png;base64,", "portrait", "opaque"} {
+				if !bytes.Contains(body, []byte(marker)) {
+					t.Errorf("missing %s in follow-up", marker)
+				}
+			}
+			writeResponse(w, `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Рыжие волосы."}]}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	tools := app.NewTurn(42, []app.Tool{{Spec: domain.ToolSpec{Name: "read_material", Parameters: map[string]any{"type": "object"}}, MaxCalls: 1,
+		Read: func(context.Context, int64, domain.ToolCall) (domain.ToolOutput, error) {
+			return domain.ToolOutput{Text: "portrait", Images: []domain.ToolImage{{Key: "face", Label: "portrait", Image: domain.Image{Data: []byte("image-data"), MIMEType: "image/png"}}}}, nil
+		}}})
+	client := newClient("test", "test", server.URL, server.Client())
+	result, err := client.Respond(t.Context(), requestWithUserMessage(), tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(result.ItemsJSON, []byte("data:image")) || !bytes.Contains(result.ItemsJSON, []byte("portrait")) {
+		t.Fatalf("archived unexpected media %s", result.ItemsJSON)
+	}
+	if _, err := decodeContext(domain.ModelContext{Initialized: true, ItemsJSON: result.ItemsJSON}); err != nil {
+		t.Fatal(err)
+	}
 }

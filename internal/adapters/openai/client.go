@@ -102,6 +102,9 @@ func (c *Client) Respond(ctx context.Context, request domain.AgentRequest, avail
 
 	turnStage := observability.Start(ctx, request.UpdateID, "agent_turn")
 
+	// Keep tool exchanges separate from the history eligible for compaction.
+	var live, archive []responses.ResponseInputItemUnionParam
+	budget := toolMediaBudget{seen: make(map[string]bool)}
 	responseCalls := 0
 	for {
 		responseCalls++
@@ -109,12 +112,12 @@ func (c *Client) Respond(ctx context.Context, request domain.AgentRequest, avail
 		if request.RequiredTool != "" && !tools.proposals[request.RequiredTool] {
 			return domain.AgentResult{}, ErrInvalidRequest
 		}
-		input, err := c.prepareInput(ctx, request.UpdateID, request.Instructions, items, tools, responseCalls)
+		input, err := c.prepareInput(ctx, request.UpdateID, request.Instructions, items, live, tools, responseCalls)
 		if err != nil {
 			return domain.AgentResult{}, err
 		}
 		items = input
-		response, err := c.createResponse(ctx, request.UpdateID, responseCalls, request.Instructions, items, tools)
+		response, err := c.createResponse(ctx, request.UpdateID, responseCalls, request.Instructions, append(items, live...), tools)
 		if err != nil {
 			return domain.AgentResult{}, err
 		}
@@ -122,7 +125,8 @@ func (c *Client) Respond(ctx context.Context, request domain.AgentRequest, avail
 			observability.Start(ctx, request.UpdateID, "response_validation").Fail(ctx, "incomplete_response", "response_status", responseStatus(response))
 			return domain.AgentResult{}, ErrIncompleteResponse
 		}
-		if err := appendResponseOutput(&items, response.Output); err != nil {
+		var modelOutput []responses.ResponseInputItemUnionParam
+		if err := appendResponseOutput(&modelOutput, response.Output); err != nil {
 			observability.Start(ctx, request.UpdateID, "response_output_validation").Fail(ctx, "invalid_response_output")
 			return domain.AgentResult{}, err
 		}
@@ -132,6 +136,8 @@ func (c *Client) Respond(ctx context.Context, request domain.AgentRequest, avail
 			return domain.AgentResult{}, err
 		}
 		if len(calls) == 0 {
+			items = append(items, archive...)
+			items = append(items, modelOutput...)
 			text := limitOutputText(strings.TrimSpace(response.OutputText()))
 			if text == "" {
 				observability.Start(ctx, request.UpdateID, "response_validation").Fail(ctx, "empty_response")
@@ -167,7 +173,10 @@ func (c *Client) Respond(ctx context.Context, request domain.AgentRequest, avail
 		}
 		functionOutput := responses.ResponseInputItemParamOfFunctionCallOutput(output.Text)
 		functionOutput.OfFunctionCallOutput.CallID = param.NewOpt(call.CallID)
-		items = append(items, functionOutput)
+		archive = append(archive, modelOutput...)
+		archive = append(archive, functionOutput)
+		live = append(live, modelOutput...)
+		live = append(live, budget.forModel(call.CallID, output, functionOutput))
 	}
 }
 
@@ -241,8 +250,8 @@ func (c *Client) Describe(ctx context.Context, updateID int64, images []domain.I
 	return description, nil
 }
 
-func (c *Client) prepareInput(ctx context.Context, updateID int64, instructions string, items []responses.ResponseInputItemUnionParam, tools toolOptions, attempt int) ([]responses.ResponseInputItemUnionParam, error) {
-	count, err := c.countInputTokens(ctx, updateID, "preflight", instructions, items, tools, attempt)
+func (c *Client) prepareInput(ctx context.Context, updateID int64, instructions string, items, live []responses.ResponseInputItemUnionParam, tools toolOptions, attempt int) ([]responses.ResponseInputItemUnionParam, error) {
+	count, err := c.countInputTokens(ctx, updateID, "preflight", instructions, append(items, live...), tools, attempt)
 	if err != nil {
 		return nil, err
 	}
@@ -255,7 +264,7 @@ func (c *Client) prepareInput(ctx context.Context, updateID int64, instructions 
 	if err != nil {
 		return nil, err
 	}
-	compactedCount, err := c.countInputTokens(ctx, updateID, "post_compaction", instructions, compacted, tools, attempt)
+	compactedCount, err := c.countInputTokens(ctx, updateID, "post_compaction", instructions, append(compacted, live...), tools, attempt)
 	if err != nil {
 		return nil, err
 	}
@@ -363,6 +372,38 @@ func (c *Client) createResponse(ctx context.Context, updateID int64, attempt int
 	}
 	stage.Complete(ctx, "attempt", attempt, "model", c.model, "reasoning_effort", string(c.reasoningEffort), "response_status", string(response.Status), "input_tokens", response.Usage.InputTokens, "output_tokens", response.Usage.OutputTokens, "output_item_count", len(response.Output), "tool_enabled", len(tools.params) > 0)
 	return response, nil
+}
+
+const maxToolImagesPerTurn = 4
+
+type toolMediaBudget struct {
+	seen         map[string]bool
+	encodedBytes int
+}
+
+func (b *toolMediaBudget) forModel(callID string, output domain.ToolOutput, plain responses.ResponseInputItemUnionParam) responses.ResponseInputItemUnionParam {
+	if len(output.Images) == 0 {
+		return plain
+	}
+	parts := responses.ResponseFunctionCallOutputItemListParam{responses.ResponseFunctionCallOutputItemParamOfInputText(output.Text)}
+	for _, ref := range output.Images {
+		img := ref.Image
+		size := base64.StdEncoding.EncodedLen(len(img.Data))
+		if b.seen[ref.Key] || len(b.seen) >= maxToolImagesPerTurn || len(img.Data) > MaxMediaImageBytes || b.encodedBytes+size > MaxMediaRequestBytes {
+			continue
+		}
+		b.seen[ref.Key] = true
+		b.encodedBytes += size
+		url := "data:" + img.MIMEType + ";base64," + base64.StdEncoding.EncodeToString(img.Data)
+		parts = append(parts, responses.ResponseFunctionCallOutputItemParamOfInputText(ref.Label),
+			responses.ResponseFunctionCallOutputItemUnionParam{OfInputImage: &responses.ResponseInputImageContentParam{ImageURL: param.NewOpt(url)}})
+	}
+	if len(parts) == 1 {
+		return plain
+	}
+	item := responses.ResponseInputItemParamOfFunctionCallOutput(parts)
+	item.OfFunctionCallOutput.CallID = param.NewOpt(callID)
+	return item
 }
 
 type toolOptions struct {

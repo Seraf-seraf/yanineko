@@ -109,6 +109,9 @@ func buildIndex(files fs.FS, role profile) (*Index, error) {
 		if strings.TrimSpace(item.Subject) == "" {
 			return nil, fmt.Errorf("missing subject for %q", item.ID)
 		}
+		if err := validateAssets(files, *item); err != nil {
+			return nil, err
+		}
 		switch item.Kind {
 		case "text":
 		case "image":
