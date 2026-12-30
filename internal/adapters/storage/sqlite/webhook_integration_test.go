@@ -281,3 +281,55 @@ func integrationMessage(messageID int64, chat telegram.Chat, text string, entiti
 		ThreadID:       threadID,
 	}
 }
+
+func TestProfileSwitchKeepsSeparateHistories(t *testing.T) {
+	store := openImageTestStore(t, ":memory:")
+	responder := &integrationResponder{}
+	messenger := &integrationMessenger{}
+	service := app.Service{Store: store, Messenger: messenger, Responder: responder, SystemPrompt: "system"}
+	for n, id := range []string{"first", "second", "first"} {
+		service.Persona = domain.Persona{ID: id, Subject: id}
+		if err := service.Handle(t.Context(), sampleIncoming(int64(n+1), 44, domain.MessageText, id)); err != nil {
+			t.Fatal(err)
+		}
+		call := responder.calls[n]
+		if !strings.Contains(call.prompt, id) {
+			t.Fatalf("missing role in instructions: %s", call.prompt)
+		}
+		if n == 1 && len(call.history) != 1 {
+			t.Fatalf("previous history: %v", call.history)
+		}
+		if n == 2 && (len(call.history) != 3 || call.history[0].Text != "first" || call.history[1].Text != "reply-1") {
+			t.Fatalf("restored wrong history: %v", call.history)
+		}
+	}
+	pending := sampleIncoming(4, 44, domain.MessageText, "old private command")
+	pending.RequestedTool = "propose_image"
+	pending.AllowProposals = true
+	pending.ProfileID = "first"
+	beginClaimed(t, t.Context(), store, pending)
+	if _, err := store.db.Exec("UPDATE conversations SET lease_until=0"); err != nil {
+		t.Fatal(err)
+	}
+	next := sampleIncoming(5, 44, domain.MessageText, "after switch")
+	service.Persona = domain.Persona{ID: "second", Subject: "second"}
+	if err := service.Handle(t.Context(), next); err != app.ErrBusy {
+		t.Fatalf("want retry for new update, got %v", err)
+	}
+	if len(responder.calls) != 3 || messenger.sent[3].ReplyToMessageID != pending.MessageID {
+		t.Fatal("stale request was regenerated or not closed")
+	}
+	if err := service.Handle(t.Context(), pending); err != nil {
+		t.Fatal(err)
+	}
+	if err := service.Handle(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	if len(responder.calls) != 4 {
+		t.Fatal("duplicate notice or stuck chat")
+	}
+	var raw string
+	if err := store.db.QueryRow("SELECT input_text FROM processed_updates WHERE update_id=4").Scan(&raw); err != nil || raw != "" {
+		t.Fatalf("unredacted command: %q %v", raw, err)
+	}
+}

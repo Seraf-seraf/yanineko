@@ -15,6 +15,9 @@ const (
 )
 
 type Incoming struct {
+	ProfileID        string
+	RequestedTool    string
+	AllowProposals   bool
 	UpdateID         int64
 	Key              ConversationKey
 	MessageID        int64

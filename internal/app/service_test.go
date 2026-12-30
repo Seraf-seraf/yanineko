@@ -470,3 +470,13 @@ func (m *testMessenger) Send(_ context.Context, message domain.Outgoing) (int64,
 	}
 	return int64(len(m.sent)), nil
 }
+
+func TestRoleInstructionsIncludeAliasesAndDescription(t *testing.T) {
+	svc := Service{SystemPrompt: "private instructions", Persona: domain.Persona{ID: "pilot", Subject: "Мира", Aliases: []string{"Лётчица"}, Summary: "Рыжие волосы."}}
+	got := svc.instructions()
+	for _, piece := range []string{svc.SystemPrompt, "Мира", "Лётчица", "Рыжие волосы."} {
+		if !strings.Contains(got, piece) {
+			t.Errorf("missing %q", piece)
+		}
+	}
+}

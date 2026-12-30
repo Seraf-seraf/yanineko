@@ -418,3 +418,44 @@ func sampleIncoming(updateID int64, chatID int64, kind domain.MessageKind, text 
 		Kind:      kind,
 	}
 }
+
+func TestSQLiteProfileHistoryAndResume(t *testing.T) {
+	ctx := t.Context()
+	store := openImageTestStore(t, ":memory:")
+	first := sampleIncoming(71, 1, domain.MessageText, "old profile")
+	claim := beginClaimed(t, ctx, store, first)
+	if err := store.CommitResponse(ctx, claim, "reply", testModelContext()); err != nil {
+		t.Fatal(err)
+	}
+	d, err := store.ClaimDelivery(ctx, first.UpdateID, app.DeliveryLeaseDuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.MarkSent(ctx, d.Delivery, 75); err != nil {
+		t.Fatal(err)
+	}
+	draw := sampleIncoming(72, 1, domain.MessageText, "draw me")
+	draw.RequestedTool = "propose_image"
+	draw.AllowProposals = true
+	draw.ProfileID = "pilot"
+	draw.Author = &domain.Author{ID: 55}
+	claim = beginClaimed(t, ctx, store, draw)
+	if cached, err := store.ModelContext(ctx, claim); err != nil || cached.Initialized {
+		t.Fatalf("other profile cache: %+v %v", cached, err)
+	}
+	if history, err := store.History(ctx, claim, 0); err != nil || len(history) != 0 {
+		t.Fatalf("history contains command or wrong profile: %+v, %v", history, err)
+	}
+	if _, err = store.db.Exec("UPDATE conversations SET lease_until=0"); err != nil {
+		t.Fatal(err)
+	}
+	next := sampleIncoming(73, 1, domain.MessageText, "new request")
+	result, err := store.Begin(ctx, next, app.ConversationLeaseDuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed := result.Claim.Incoming
+	if !result.RetryCurrent || resumed.ProfileID != draw.ProfileID || !resumed.AllowProposals || resumed.RequestedTool != draw.RequestedTool || resumed.Author.ID != 55 {
+		t.Fatalf("resume: %+v", result)
+	}
+}

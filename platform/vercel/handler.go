@@ -80,6 +80,7 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 			defer store.Close()
 			service := app.Service{
 				SystemPrompt:   cfg.SystemPrompt,
+				Persona:        memory.Persona(),
 				Store:          store,
 				Responder:      responder,
 				MediaDescriber: responder,

@@ -56,6 +56,9 @@ type conversationRecord struct {
 }
 
 type updateRecord struct {
+	ProfileID          string
+	RequestedTool      string
+	AllowProposals     bool
 	UpdateID           int64
 	ChatID             int64
 	ThreadID           int64
@@ -189,7 +192,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		"migrations/001_initial.sql", "migrations/002_model_contexts.sql",
 		"migrations/003_archive_order.sql", "migrations/004_authors.sql",
 		"migrations/005_image_orders.sql", "migrations/006_image_invoices.sql",
-		"migrations/007_image_order_numbers.sql",
+		"migrations/007_image_order_numbers.sql", "migrations/008_role_context.sql",
 	} {
 		migrationVersion := version + 1
 		var applied int64
@@ -223,6 +226,9 @@ func (s *Store) migrate(ctx context.Context) error {
 }
 
 func (s *Store) Begin(ctx context.Context, incoming domain.Incoming, leaseDuration time.Duration) (app.BeginResult, error) {
+	if incoming.ProfileID == "" {
+		incoming.ProfileID = "default"
+	}
 	if !validIncoming(incoming) || !validateDuration(leaseDuration) {
 		return app.BeginResult{}, ErrDatabaseConfiguration
 	}
@@ -324,10 +330,10 @@ func (s *Store) Begin(ctx context.Context, incoming domain.Incoming, leaseDurati
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO processed_updates (
 			update_id, chat_id, thread_id, source_message_id, input_text, kind, state,
-			processing_owner, processing_version, author_id, author_username, author_name, author_order
-		) VALUES (?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?, ?, ?)`,
+			processing_owner, processing_version, author_id, author_username, author_name, author_order, profile_id, requested_tool, allow_proposals
+		) VALUES (?, ?, ?, ?, ?, ?, 'processing', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		incoming.UpdateID, incoming.Key.ChatID, incoming.Key.ThreadID, incoming.MessageID,
-		incoming.Text, kindName(incoming.Kind), owner, version, authorID(incoming.Author), authorUsername(incoming.Author), authorName(incoming.Author), authorOrder(incoming.Author)); err != nil {
+		incoming.Text, kindName(incoming.Kind), owner, version, authorID(incoming.Author), authorUsername(incoming.Author), authorName(incoming.Author), authorOrder(incoming.Author), incoming.ProfileID, incoming.RequestedTool, incoming.AllowProposals); err != nil {
 		if isConstraintError(err) {
 			return app.BeginResult{}, ErrUpdateConflict
 		}
@@ -341,8 +347,8 @@ func (s *Store) Begin(ctx context.Context, incoming domain.Incoming, leaseDurati
 			return app.BeginResult{}, databaseError(ctx, err, ErrDatabaseOperation)
 		}
 	}
-	if incoming.Kind == domain.MessageText {
-		if err := insertArchivedUserMessage(ctx, tx, incoming.Key, incoming.UpdateID, incoming.Text, incoming.Author); err != nil {
+	if incoming.Kind == domain.MessageText && incoming.RequestedTool == "" {
+		if err := insertArchivedUserMessage(ctx, tx, incoming); err != nil {
 			return app.BeginResult{}, err
 		}
 	}
@@ -375,9 +381,9 @@ func (s *Store) History(ctx context.Context, claim app.Claim, afterUpdateID int6
 	rows, err := tx.QueryContext(ctx, `
 		SELECT update_id, archive_order, role, content, author_id, author_username, author_name, author_order
 		FROM conversation_messages
-		WHERE chat_id = ? AND thread_id = ? AND archive_order > ?
+		WHERE chat_id = ? AND thread_id = ? AND profile_id = ? AND archive_order > ?
 		ORDER BY archive_order`,
-		claim.Incoming.Key.ChatID, claim.Incoming.Key.ThreadID, afterUpdateID)
+		claim.Incoming.Key.ChatID, claim.Incoming.Key.ThreadID, claim.Incoming.ProfileID, afterUpdateID)
 	if err != nil {
 		return nil, databaseError(ctx, err, ErrDatabaseOperation)
 	}
@@ -471,8 +477,8 @@ func (s *Store) ModelContext(ctx context.Context, claim app.Claim) (domain.Model
 	var itemsJSON string
 	err = tx.QueryRowContext(ctx, `
 		SELECT through_message_order, items_json
-		FROM model_contexts WHERE chat_id = ? AND thread_id = ?`,
-		claim.Incoming.Key.ChatID, claim.Incoming.Key.ThreadID).Scan(
+		FROM model_contexts WHERE chat_id = ? AND thread_id = ? AND profile_id = ?`,
+		claim.Incoming.Key.ChatID, claim.Incoming.Key.ThreadID, claim.Incoming.ProfileID).Scan(
 		&modelContext.ThroughMessageOrder, &itemsJSON)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return domain.ModelContext{}, databaseError(ctx, err, ErrDatabaseOperation)
@@ -492,10 +498,17 @@ func (s *Store) ModelContext(ctx context.Context, claim app.Claim) (domain.Model
 }
 
 func (s *Store) CommitResponse(ctx context.Context, claim app.Claim, response string, modelContext domain.ModelContext) error {
-	if claim.Incoming.Kind != domain.MessageText {
+	if claim.Incoming.Kind != domain.MessageText || !modelContext.Initialized {
 		return ErrLeaseLost
 	}
 	return s.commitResponse(ctx, claim, response, modelContext)
+}
+
+func (s *Store) CommitNotice(ctx context.Context, claim app.Claim, response string) error {
+	if claim.Incoming.Kind != domain.MessageText {
+		return ErrLeaseLost
+	}
+	return s.commitResponse(ctx, claim, response, domain.ModelContext{})
 }
 
 func (s *Store) CommitAbout(ctx context.Context, claim app.Claim, response string) error {
@@ -509,7 +522,7 @@ func (s *Store) commitResponse(ctx context.Context, claim app.Claim, response st
 	if !validClaim(claim) || strings.TrimSpace(response) == "" || len(response) > app.MaxConversationTextBytes || !utf8.ValidString(response) || strings.ContainsRune(response, '\x00') {
 		return ErrDatabaseConfiguration
 	}
-	if claim.Incoming.Kind == domain.MessageText && (!modelContext.Initialized || len(modelContext.ItemsJSON) == 0 || !json.Valid(modelContext.ItemsJSON) || modelContext.ItemsJSON[0] != '[') {
+	if modelContext.Initialized && (len(modelContext.ItemsJSON) == 0 || !json.Valid(modelContext.ItemsJSON) || modelContext.ItemsJSON[0] != '[') {
 		return ErrDatabaseConfiguration
 	}
 	tx, err := s.begin(ctx)
@@ -531,12 +544,12 @@ func (s *Store) commitResponse(ctx context.Context, claim app.Claim, response st
 	if !claimOwns(conversation, update, claim) {
 		return ErrLeaseLost
 	}
-	if claim.Incoming.Kind == domain.MessageText {
+	if modelContext.Initialized {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO conversation_messages (chat_id, thread_id, update_id, archive_order, role, content)
-			VALUES (?, ?, ?, (SELECT COALESCE(MAX(archive_order), 0) + 1 FROM conversation_messages WHERE chat_id = ? AND thread_id = ?), 'assistant', ?)`,
+			INSERT INTO conversation_messages (chat_id, thread_id, update_id, archive_order, role, content, profile_id)
+			VALUES (?, ?, ?, (SELECT COALESCE(MAX(archive_order), 0) + 1 FROM conversation_messages WHERE chat_id = ? AND thread_id = ?), 'assistant', ?, ?)`,
 			claim.Incoming.Key.ChatID, claim.Incoming.Key.ThreadID, claim.Incoming.UpdateID,
-			claim.Incoming.Key.ChatID, claim.Incoming.Key.ThreadID, response); err != nil {
+			claim.Incoming.Key.ChatID, claim.Incoming.Key.ThreadID, response, claim.Incoming.ProfileID); err != nil {
 			return databaseError(ctx, err, ErrDatabaseOperation)
 		}
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(archive_order), 0) FROM conversation_messages WHERE chat_id = ? AND thread_id = ?`,
@@ -544,22 +557,29 @@ func (s *Store) commitResponse(ctx context.Context, claim app.Claim, response st
 			return databaseError(ctx, err, ErrDatabaseOperation)
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO model_contexts (chat_id, thread_id, through_message_order, items_json)
-			VALUES (?, ?, ?, ?)
+			INSERT INTO model_contexts (chat_id, thread_id, through_message_order, items_json,profile_id)
+			VALUES (?, ?, ?, ?, ?)
 			ON CONFLICT (chat_id, thread_id) DO UPDATE SET
+				profile_id = excluded.profile_id,
 				through_message_order = excluded.through_message_order,
 				items_json = excluded.items_json,
 				updated_at = julianday('now')`,
-			claim.Incoming.Key.ChatID, claim.Incoming.Key.ThreadID, modelContext.ThroughMessageOrder, string(modelContext.ItemsJSON)); err != nil {
+			claim.Incoming.Key.ChatID, claim.Incoming.Key.ThreadID, modelContext.ThroughMessageOrder, string(modelContext.ItemsJSON), claim.Incoming.ProfileID); err != nil {
 			return databaseError(ctx, err, ErrDatabaseOperation)
 		}
 	}
+	notice := claim.Incoming.Kind == domain.MessageText && !modelContext.Initialized
+	if notice {
+		if err := removeTurnInput(ctx, tx, claim.Incoming); err != nil {
+			return err
+		}
+	}
 	result, err := tx.ExecContext(ctx, `
-		UPDATE processed_updates
-		SET state = 'ready', response_text = ?, updated_at = julianday('now')
+        UPDATE processed_updates
+        SET state = 'ready', response_text = ?, input_text=CASE WHEN ? THEN '' ELSE input_text END, updated_at = julianday('now')
 		WHERE update_id = ? AND state = 'processing'
 		  AND processing_owner = ? AND processing_version = ?`,
-		response, claim.Incoming.UpdateID, claim.OwnerToken, claim.Version)
+		response, notice, claim.Incoming.UpdateID, claim.OwnerToken, claim.Version)
 	if err != nil {
 		return databaseError(ctx, err, ErrDatabaseOperation)
 	}
@@ -778,8 +798,8 @@ func (s *Store) beginExisting(ctx context.Context, tx *transaction, conversation
 	claim := claimFromRecord(update)
 	switch update.State {
 	case "processing":
-		if update.Kind == "text" {
-			if err := insertArchivedUserMessage(ctx, tx, domain.ConversationKey{ChatID: update.ChatID, ThreadID: update.ThreadID}, update.UpdateID, update.InputText, incomingFromRecord(update).Author); err != nil {
+		if update.Kind == "text" && update.RequestedTool == "" {
+			if err := insertArchivedUserMessage(ctx, tx, claim.Incoming); err != nil {
 				return app.BeginResult{}, err
 			}
 		}
@@ -825,8 +845,8 @@ func (s *Store) beginEarlierPending(ctx context.Context, tx *transaction, conver
 	claim := claimFromRecord(update)
 	switch update.State {
 	case "processing":
-		if update.Kind == "text" {
-			if err := insertArchivedUserMessage(ctx, tx, domain.ConversationKey{ChatID: update.ChatID, ThreadID: update.ThreadID}, update.UpdateID, update.InputText, incomingFromRecord(update).Author); err != nil {
+		if update.Kind == "text" && update.RequestedTool == "" {
+			if err := insertArchivedUserMessage(ctx, tx, claim.Incoming); err != nil {
 				return app.BeginResult{}, false, err
 			}
 		}
@@ -874,12 +894,22 @@ func (s *Store) beginEarlierPending(ctx context.Context, tx *transaction, conver
 	}
 }
 
-func insertArchivedUserMessage(ctx context.Context, tx *transaction, key domain.ConversationKey, updateID int64, text string, author *domain.Author) error {
+func insertArchivedUserMessage(ctx context.Context, tx *transaction, in domain.Incoming) error {
+	key, author := in.Key, in.Author
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO conversation_messages (chat_id, thread_id, update_id, archive_order, role, content, author_id, author_username, author_name, author_order)
-		VALUES (?, ?, ?, (SELECT COALESCE(MAX(archive_order), 0) + 1 FROM conversation_messages WHERE chat_id = ? AND thread_id = ?), 'user', ?, ?, ?, ?, ?)
+		INSERT INTO conversation_messages (chat_id, thread_id, update_id, archive_order, role, content, author_id, author_username, author_name, author_order,profile_id)
+		VALUES (?, ?, ?, (SELECT COALESCE(MAX(archive_order), 0) + 1 FROM conversation_messages WHERE chat_id = ? AND thread_id = ?), 'user', ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (chat_id, thread_id, update_id, role) DO NOTHING`,
-		key.ChatID, key.ThreadID, updateID, key.ChatID, key.ThreadID, text, authorID(author), authorUsername(author), authorName(author), authorOrder(author)); err != nil {
+		key.ChatID, key.ThreadID, in.UpdateID, key.ChatID, key.ThreadID, in.Text, authorID(author), authorUsername(author), authorName(author), authorOrder(author), in.ProfileID); err != nil {
+		return databaseError(ctx, err, ErrDatabaseOperation)
+	}
+	return nil
+}
+
+func removeTurnInput(ctx context.Context, tx *transaction, in domain.Incoming) error {
+	_, err := tx.ExecContext(ctx, `DELETE FROM conversation_messages
+ WHERE chat_id=? AND thread_id=? AND update_id=? AND profile_id=? AND role='user'`, in.Key.ChatID, in.Key.ThreadID, in.UpdateID, in.ProfileID)
+	if err != nil {
 		return databaseError(ctx, err, ErrDatabaseOperation)
 	}
 	return nil
@@ -920,12 +950,12 @@ func loadUpdate(ctx context.Context, tx *transaction, updateID int64) (updateRec
 	err := tx.QueryRowContext(ctx, `
 		SELECT update_id, chat_id, thread_id, source_message_id, input_text, kind, state,
 		       processing_owner, processing_version, response_text, telegram_message_id,
-		       delivery_owner, delivery_lease_until, author_id, author_username, author_name, author_order
+		       delivery_owner, delivery_lease_until, author_id, author_username, author_name, author_order, profile_id, requested_tool, allow_proposals
 		FROM processed_updates WHERE update_id = ?`, updateID).Scan(
 		&record.UpdateID, &record.ChatID, &record.ThreadID, &record.SourceMessageID,
 		&record.InputText, &record.Kind, &record.State, &record.ProcessingOwner,
 		&record.ProcessingVersion, &record.ResponseText, &record.TelegramMessageID,
-		&record.DeliveryOwner, &record.DeliveryLeaseUntil, &record.AuthorID, &record.AuthorUsername, &record.AuthorName, &record.AuthorOrder)
+		&record.DeliveryOwner, &record.DeliveryLeaseUntil, &record.AuthorID, &record.AuthorUsername, &record.AuthorName, &record.AuthorOrder, &record.ProfileID, &record.RequestedTool, &record.AllowProposals)
 	return record, err
 }
 
@@ -934,7 +964,7 @@ func loadPending(ctx context.Context, tx *transaction, key domain.ConversationKe
 	err := tx.QueryRowContext(ctx, `
 		SELECT update_id, chat_id, thread_id, source_message_id, input_text, kind, state,
 		       processing_owner, processing_version, response_text, telegram_message_id,
-		       delivery_owner, delivery_lease_until, author_id, author_username, author_name, author_order
+		       delivery_owner, delivery_lease_until, author_id, author_username, author_name, author_order, profile_id, requested_tool, allow_proposals
 		FROM processed_updates
 		WHERE chat_id = ? AND thread_id = ? AND update_id <> ?
 		  AND state IN ('processing', 'ready', 'sending')
@@ -942,7 +972,7 @@ func loadPending(ctx context.Context, tx *transaction, key domain.ConversationKe
 		&record.UpdateID, &record.ChatID, &record.ThreadID, &record.SourceMessageID,
 		&record.InputText, &record.Kind, &record.State, &record.ProcessingOwner,
 		&record.ProcessingVersion, &record.ResponseText, &record.TelegramMessageID,
-		&record.DeliveryOwner, &record.DeliveryLeaseUntil, &record.AuthorID, &record.AuthorUsername, &record.AuthorName, &record.AuthorOrder)
+		&record.DeliveryOwner, &record.DeliveryLeaseUntil, &record.AuthorID, &record.AuthorUsername, &record.AuthorName, &record.AuthorOrder, &record.ProfileID, &record.RequestedTool, &record.AllowProposals)
 	return record, err
 }
 
@@ -1078,7 +1108,8 @@ func claimOwns(conversation conversationRecord, update updateRecord, claim app.C
 	return leaseActive(conversation) && conversation.Version == claim.Version &&
 		conversation.LeaseOwner.Valid && conversation.LeaseOwner.String == claim.OwnerToken &&
 		update.State == "processing" && update.ProcessingOwner == claim.OwnerToken &&
-		update.ProcessingVersion == claim.Version && matchesIncoming(update, claim.Incoming)
+		update.ProcessingVersion == claim.Version && matchesIncoming(update, claim.Incoming) &&
+		update.ProfileID == claim.Incoming.ProfileID && update.RequestedTool == claim.Incoming.RequestedTool && update.AllowProposals == claim.Incoming.AllowProposals
 }
 
 func validDelivery(delivery app.Delivery) bool {
@@ -1116,7 +1147,7 @@ func matchesIncoming(record updateRecord, incoming domain.Incoming) bool {
 		return false
 	}
 	return record.ChatID == incoming.Key.ChatID && record.ThreadID == incoming.Key.ThreadID &&
-		record.SourceMessageID == incoming.MessageID && record.InputText == incoming.Text &&
+		record.SourceMessageID == incoming.MessageID && (record.InputText == incoming.Text || record.InputText == "" && record.State != "processing") &&
 		record.Kind == kindName(incoming.Kind)
 }
 
@@ -1137,6 +1168,7 @@ func incomingFromRecord(record updateRecord) domain.Incoming {
 		author = &domain.Author{ID: record.AuthorID.Int64, Username: record.AuthorUsername.String, Name: record.AuthorName.String, Order: record.AuthorOrder.Int64}
 	}
 	return domain.Incoming{
+		ProfileID: record.ProfileID, RequestedTool: record.RequestedTool, AllowProposals: record.AllowProposals,
 		UpdateID:  record.UpdateID,
 		Key:       domain.ConversationKey{ChatID: record.ChatID, ThreadID: record.ThreadID},
 		MessageID: record.SourceMessageID,
