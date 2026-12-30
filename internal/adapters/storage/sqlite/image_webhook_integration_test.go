@@ -166,7 +166,8 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		recipient, _ := cmd["recipient"].(object)
 		if recipient["kind"] != "bot" || recipient["id"] != "87" ||
-			cmd["amountMinor"] != "24876" || cmd["expectedRate"] != "0.5" || cmd["userTelegramId"] != "300" {
+			cmd["amountMinor"] != "24876" || cmd["expectedRate"] != "0.5" || cmd["userTelegramId"] != "300" ||
+			cmd["message"] != "Генерация изображения "+strings.TrimPrefix(h.cardHeader, "Заказ №") {
 			h.t.Error("incorrect terms")
 		}
 		key, _ := cmd["requestId"].(string)
@@ -214,7 +215,7 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		orderID := strings.TrimPrefix(h.purchaseKey, "order_yn_")
 		payer, _ := cmd["payer"].(object)
 		if payer["kind"] != "user" || payer["telegramId"] != "300" || cmd["requestId"] != "yn_invoice_"+orderID ||
-			cmd["amountMinor"] != "24876" || cmd["purpose"] != "Рисунок №"+orderID || cmd["expiresAt"] == nil {
+			cmd["amountMinor"] != "24876" || cmd["purpose"] != "Рисунок №"+strings.TrimPrefix(h.cardHeader, "Заказ №") || cmd["expiresAt"] == nil {
 			h.t.Errorf("wrong invoice terms: %v", cmd)
 		}
 		if h.invoice == nil {
@@ -454,7 +455,16 @@ func TestImageOrderEndToEnd(t *testing.T) {
 			api.mu.Lock()
 			buttons := slices.Clone(api.buttons)
 			cancel := api.cancel
+			number := strings.TrimPrefix(api.cardHeader, "Заказ №")
 			api.mu.Unlock()
+			if len(number) != 6 || number == id {
+				t.Fatalf("public number = %q, internal ID = %q", number, id)
+			}
+			if tc.name == "landscape" {
+				if got, err := orders.Status(ctx, strings.ToLower(number), 300, domain.ConversationKey{ChatID: 300}); err != nil || got.ID != id {
+					t.Fatalf("lookup by number = %q, %v", got.ID, err)
+				}
+			}
 			if len(buttons) != 2 {
 				t.Fatalf("expected two price buttons, got %d", len(buttons))
 			}
@@ -518,6 +528,9 @@ func TestImageOrderEndToEnd(t *testing.T) {
 			}
 			if o.State == domain.Sent && o.DeliveryID != 42 || o.State == domain.Refunded && o.Refund.OperationID != 4 {
 				t.Fatal("missing durable result")
+			}
+			if tc.name == "invalid image" && o.Failure != "generation_invalid_jpeg" {
+				t.Fatalf("refund reason = %q", o.Failure)
 			}
 			var cleared bool
 			if err := db.QueryRow("SELECT jpeg IS NULL AND prompt='' FROM image_orders").Scan(&cleared); err != nil || !cleared {

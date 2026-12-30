@@ -12,17 +12,18 @@ import (
 )
 
 var (
-	ErrOrderNotFound = errors.New("image order not found")
-	ErrOrderChanged  = errors.New("image order already changed")
-	ErrOfferPending  = errors.New("image order card not yet saved")
-	ErrForeignOrder  = errors.New("image order belongs to another author")
-	ErrActiveOrder   = errors.New("author already has an active image order")
-	ErrInvalidOrder  = errors.New("invalid image order")
+	ErrOrderNotFound    = errors.New("image order not found")
+	ErrOrderNumberTaken = errors.New("image order number already taken")
+	ErrOrderChanged     = errors.New("image order already changed")
+	ErrOfferPending     = errors.New("image order card not yet saved")
+	ErrForeignOrder     = errors.New("image order belongs to another author")
+	ErrActiveOrder      = errors.New("author already has an active image order")
+	ErrInvalidOrder     = errors.New("invalid image order")
 )
 
 type ImageOrderStore interface {
 	CreateImage(context.Context, domain.ImageOrder) (domain.ImageOrder, error)
-	// ImageByID omits the JPEG. NextImage includes it when delivery is due.
+	// ImageByID accepts the internal ID or the public number and omits the JPEG.
 	ImageByID(context.Context, int64, string) (domain.ImageOrder, error)
 	NextImage(context.Context, int64, time.Time) (domain.ImageOrder, error)
 	// SaveImage compares version and owner, and samples the clock after acquiring the write lock.
@@ -61,10 +62,22 @@ func (s ImageOrders) Offer(ctx context.Context, in domain.Incoming) (domain.Imag
 		return domain.ImageOrder{}, ErrInvalidOrder
 	}
 	now := s.now()
-	return s.Store.CreateImage(ctx, domain.ImageOrder{
+	order := domain.ImageOrder{
 		ID: s.id(), BotID: s.BotID, AuthorID: in.Author.ID, Key: in.Key, SourceID: in.MessageID, UpdateID: in.UpdateID, Prompt: prompt,
 		CreatedAt: now, ChooseBy: now.Add(domain.ChoiceWindow), State: domain.Draft, Version: 1, NextAt: now,
-	})
+	}
+	const (
+		numberChars       = 6
+		maxNumberAttempts = 3
+	)
+	for range maxNumberAttempts {
+		order.PublicNumber = rand.Text()[:numberChars]
+		created, err := s.Store.CreateImage(ctx, order)
+		if !errors.Is(err, ErrOrderNumberTaken) {
+			return created, err
+		}
+	}
+	return domain.ImageOrder{}, ErrOrderNumberTaken
 }
 
 func (s ImageOrders) Status(ctx context.Context, id string, authorID int64, key domain.ConversationKey) (domain.ImageOrder, error) {

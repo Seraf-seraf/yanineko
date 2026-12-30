@@ -17,7 +17,8 @@ const imageOrderColumns = `id,bot_id,author_id,update_id,source_id,chat_id,threa
  purchase_request_id,purchase_operation_id,purchase_attempt,purchase_rejection,
  refund_request_id,refund_operation_id,refund_attempt,refund_rejection,
  created_at,choose_by,start_by,generate_by,deliver_by,retry_by,next_at,lease_until,
- owner,version,retries,failure,prepared_by,invoice_expires_at,invoice_id,invoice_payer_id`
+ owner,version,retries,failure,prepared_by,invoice_expires_at,invoice_id,invoice_payer_id,
+ COALESCE(public_number,'')`
 
 type imageScanner interface{ Scan(...any) error }
 
@@ -36,8 +37,8 @@ func (s *Store) CreateImage(ctx context.Context, order domain.ImageOrder) (domai
  purchase_request_id,purchase_operation_id,purchase_attempt,purchase_rejection,
  refund_request_id,refund_operation_id,refund_attempt,refund_rejection,
  created_at,choose_by,start_by,generate_by,deliver_by,retry_by,next_at,lease_until,
- owner,version,retries,failure,jpeg,jpeg_sha256,prepared_by
-) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?) ON CONFLICT DO NOTHING`,
+ owner,version,retries,failure,jpeg,jpeg_sha256,prepared_by,public_number
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,?,NULLIF(?,'')) ON CONFLICT DO NOTHING`,
 		order.ID, order.BotID, order.AuthorID, order.UpdateID, order.SourceID,
 		order.Key.ChatID, order.Key.ThreadID, order.CardID, order.DeliveryID, string(order.State),
 		order.Prompt, string(order.Orientation), order.Quote.Rate, int64(order.Quote.Amount), int64(order.Quote.Fee), order.ProviderID,
@@ -45,7 +46,7 @@ func (s *Store) CreateImage(ctx context.Context, order domain.ImageOrder) (domai
 		order.Refund.RequestID, order.Refund.OperationID, order.Refund.Attempt, order.Refund.Rejection,
 		imageMicros(order.CreatedAt), imageMicros(order.ChooseBy), imageMicros(order.StartBy), imageMicros(order.GenerateBy),
 		imageMicros(order.DeliverBy), imageMicros(order.RetryBy), imageMicros(order.NextAt), imageMicros(order.LeaseUntil),
-		order.Owner, order.Version, order.Retries, order.Failure, order.PreparedBy)
+		order.Owner, order.Version, order.Retries, order.Failure, order.PreparedBy, order.PublicNumber)
 	if err != nil {
 		return domain.ImageOrder{}, databaseError(ctx, err, ErrDatabaseOperation)
 	}
@@ -72,6 +73,9 @@ func (s *Store) CreateImage(ctx context.Context, order domain.ImageOrder) (domai
 				return domain.ImageOrder{}, databaseError(ctx, readErr, ErrDatabaseOperation)
 			}
 		}
+		if order.PublicNumber != "" {
+			return domain.ImageOrder{}, app.ErrOrderNumberTaken
+		}
 		return domain.ImageOrder{}, app.ErrOrderChanged
 	}
 	if err := saveImageOperations(ctx, tx, order); err != nil {
@@ -87,7 +91,8 @@ func (s *Store) ImageByID(ctx context.Context, botID int64, id string) (domain.I
 	if s == nil || s.db == nil || botID <= 0 || id == "" {
 		return domain.ImageOrder{}, app.ErrOrderNotFound
 	}
-	order, err := scanImageOrder(s.db.QueryRowContext(ctx, `SELECT `+imageOrderColumns+` FROM image_orders WHERE bot_id=? AND id=?`, botID, id), false)
+	order, err := scanImageOrder(s.db.QueryRowContext(ctx, `SELECT `+imageOrderColumns+`
+ FROM image_orders WHERE bot_id=? AND (id=? OR public_number=?)`, botID, id, id), false)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.ImageOrder{}, app.ErrOrderNotFound
 	}
@@ -236,6 +241,7 @@ func scanImageOrder(row imageScanner, includeJPEG bool) (domain.ImageOrder, erro
 		&created, &choose, &start, &generate, &deliver, &retry, &next, &lease,
 		&order.Owner, &version, &retries, &order.Failure, &order.PreparedBy,
 		&invoiceExpires, &order.Invoice.ID, &order.Invoice.PayerID,
+		&order.PublicNumber,
 	}
 	var jpeg, digest []byte
 	if includeJPEG {

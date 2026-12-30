@@ -108,7 +108,7 @@ func TestGenerateDoesNotRetryRejectedRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = generator.Generate(context.Background(), "cat", domain.ImageSpec{Width: 1280, Height: 720}, strings.Repeat("a", 64))
-	if err == nil || calls.Load() != 1 {
+	if err == nil || err.Error() != "generation_rate_limit" || calls.Load() != 1 {
 		t.Fatalf("Generate() = %v after %d requests, want one failed request", err, calls.Load())
 	}
 }

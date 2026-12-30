@@ -7,6 +7,7 @@ import (
 	"errors"
 	"image/jpeg"
 	"net"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -22,11 +23,9 @@ const (
 	ImageModelID = "gpt-image-2.6-flare"
 )
 
-var (
-	ErrInvalidImageRequest   = errors.New("invalid image generation request")
-	ErrImageGenerationFailed = errors.New("image generation failed")
-	ErrInvalidGeneratedJPEG  = errors.New("generated JPEG is invalid")
-)
+var ErrInvalidImageRequest = errors.New("invalid image generation request")
+
+const ErrInvalidGeneratedJPEG = app.ImageGenerationError("generation_invalid_jpeg")
 
 type ImageGenerator struct {
 	client openai.Client
@@ -108,18 +107,21 @@ func (g *ImageGenerator) Generate(ctx context.Context, prompt string, spec domai
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return app.ImageResult{}, ctxErr
 		}
-		return app.ImageResult{}, ErrImageGenerationFailed
+		return app.ImageResult{}, imageRequestError(err)
 	}
 	if response == nil || len(response.Data) != 1 {
-		return app.ImageResult{}, ErrImageGenerationFailed
+		return app.ImageResult{}, app.ImageGenerationError("generation_empty")
 	}
 	if response.Size != "" && string(response.Size) != imageSpecName(spec) {
-		return app.ImageResult{}, ErrInvalidGeneratedJPEG
+		return app.ImageResult{}, app.ImageGenerationError("generation_dimensions")
 	}
 	encoded := response.Data[0].B64JSON
 	maxEncodedBytes := base64.StdEncoding.EncodedLen(domain.MaxJPEGBytes)
-	if len(encoded) == 0 || len(encoded) > maxEncodedBytes {
-		return app.ImageResult{}, ErrInvalidGeneratedJPEG
+	if len(encoded) == 0 {
+		return app.ImageResult{}, app.ImageGenerationError("generation_empty")
+	}
+	if len(encoded) > maxEncodedBytes {
+		return app.ImageResult{}, app.ImageGenerationError("generation_too_large")
 	}
 	jpegBytes, err := base64.StdEncoding.Strict().DecodeString(encoded)
 	if err != nil {
@@ -135,6 +137,24 @@ func (g *ImageGenerator) Generate(ctx context.Context, prompt string, spec domai
 	}, nil
 }
 
+// Never persist the SDK error or provider message. Both can contain request data.
+func imageRequestError(err error) error {
+	var api *openai.Error
+	if !errors.As(err, &api) {
+		return app.ImageGenerationError("generation_request_failed")
+	}
+	switch api.Code {
+	case "content_policy_violation", "moderation_blocked":
+		return app.ImageGenerationError("generation_blocked")
+	case "insufficient_quota", "billing_hard_limit_reached":
+		return app.ImageGenerationError("generation_quota")
+	}
+	if api.StatusCode == http.StatusTooManyRequests && (api.Code == "rate_limit_exceeded" || api.Type == "rate_limit_error") {
+		return app.ImageGenerationError("generation_rate_limit")
+	}
+	return app.ImageGenerationError("generation_http_" + strconv.Itoa(api.StatusCode))
+}
+
 func validImageSpec(spec domain.ImageSpec) bool {
 	return spec == domain.Landscape.Spec() || spec == domain.Portrait.Spec()
 }
@@ -144,12 +164,18 @@ func imageSpecName(spec domain.ImageSpec) string {
 }
 
 func ValidateJPEG(data []byte, spec domain.ImageSpec) error {
-	if len(data) == 0 || len(data) > domain.MaxJPEGBytes || !validImageSpec(spec) {
+	if len(data) > domain.MaxJPEGBytes {
+		return app.ImageGenerationError("generation_too_large")
+	}
+	if len(data) == 0 || !validImageSpec(spec) {
 		return ErrInvalidGeneratedJPEG
 	}
 	config, err := jpeg.DecodeConfig(bytes.NewReader(data))
-	if err != nil || config.Width != spec.Width || config.Height != spec.Height {
+	if err != nil {
 		return ErrInvalidGeneratedJPEG
+	}
+	if config.Width != spec.Width || config.Height != spec.Height {
+		return app.ImageGenerationError("generation_dimensions")
 	}
 	if _, err := jpeg.Decode(bytes.NewReader(data)); err != nil {
 		return ErrInvalidGeneratedJPEG

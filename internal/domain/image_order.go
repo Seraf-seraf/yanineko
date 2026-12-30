@@ -84,6 +84,7 @@ type ImageInvoice struct {
 
 type ImageOrder struct {
 	ID                 string
+	PublicNumber       string
 	BotID, AuthorID    int64 // Telegram identities
 	UpdateID, SourceID int64
 	Key                ConversationKey
@@ -108,6 +109,14 @@ type ImageOrder struct {
 	PreparedBy                     string
 	Retries                        int
 	Failure                        string
+}
+
+// Orders issued before short numbers keep the identifier on their original card.
+func (o ImageOrder) Number() string {
+	if o.PublicNumber != "" {
+		return o.PublicNumber
+	}
+	return o.ID
 }
 
 func (o ImageOrder) AwaitingPayment() bool {

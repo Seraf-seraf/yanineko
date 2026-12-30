@@ -257,7 +257,7 @@ func (c *Client) submitPurchase(ctx context.Context, order domain.ImageOrder, in
 		UserTelegramID: strconv.FormatInt(order.AuthorID, 10),
 		AmountMinor:    strconv.FormatInt(int64(order.Quote.Amount), 10),
 		ExpectedRate:   order.Quote.Rate,
-		Message:        "Генерация изображения " + order.ID,
+		Message:        "Генерация изображения " + order.Number(),
 	}
 	body.Recipient.Kind = "bot"
 	body.Recipient.ID = strconv.FormatInt(c.providerID, 10)

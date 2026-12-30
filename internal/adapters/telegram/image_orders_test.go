@@ -38,7 +38,7 @@ func (s *imageOrderStore) ImageByID(_ context.Context, botID int64, id string) (
 	if s.readErr != nil {
 		return domain.ImageOrder{}, s.readErr
 	}
-	if botID != s.order.BotID || id != s.order.ID {
+	if botID != s.order.BotID || id != s.order.ID && id != s.order.Number() {
 		return domain.ImageOrder{}, app.ErrOrderNotFound
 	}
 	order := s.order
@@ -329,11 +329,26 @@ func TestDeclinedOfferHasNoKeyboard(t *testing.T) {
 	}
 }
 
+func TestRefundStatusExplainsFailedGenerationPrivately(t *testing.T) {
+	t.Parallel()
+
+	order := domain.ImageOrder{
+		Key: domain.ConversationKey{ChatID: -1001}, State: domain.Refunded, Failure: "generation_failed",
+		Quote: domain.ImageQuote{Rate: "0.5", Amount: 24876, Fee: 124},
+	}
+	if text := statusText(order, true); !strings.Contains(text, "нарисовать") || !strings.Contains(text, "250 BC вернулись") {
+		t.Fatalf("refund status = %q", text)
+	}
+	if text := statusText(order, false); strings.Contains(text, "BC") || strings.Contains(text, "автосписан") {
+		t.Fatalf("group status = %q", text)
+	}
+}
+
 func TestDeclinedGroupOrderNumberOpensPrivateStatus(t *testing.T) {
 	t.Parallel()
 
 	store := &imageOrderStore{order: domain.ImageOrder{
-		ID: "ab12cd34ef56ab12cd34ef56", BotID: testBotID, AuthorID: 55, CardID: 88,
+		ID: "ab12cd34ef56ab12cd34ef56", PublicNumber: "Q6K7TN", BotID: testBotID, AuthorID: 55, CardID: 88,
 		Key: domain.ConversationKey{ChatID: -1001}, State: domain.Declined, Failure: "permission_denied",
 		Quote: domain.ImageQuote{Rate: "0.5", Amount: 24876, Fee: 124},
 	}}
@@ -360,7 +375,7 @@ func TestDeclinedGroupOrderNumberOpensPrivateStatus(t *testing.T) {
 	if len(card.ReplyMarkup.InlineKeyboard) != 0 {
 		t.Fatalf("declined order buttons = %+v", card.ReplyMarkup)
 	}
-	number := copiedOrderNumber(t, card.Text, card.Entities, store.order.ID)
+	number := copiedOrderNumber(t, card.Text, card.Entities, store.order.PublicNumber)
 
 	for _, userID := range []int64{55, 56} {
 		update := Update{ID: userID, Message: &Message{

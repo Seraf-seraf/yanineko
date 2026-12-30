@@ -25,7 +25,7 @@ type apiInvoice struct {
 	RefundOperationID int64          `json:"refundOperationId,string"`
 }
 
-func invoicePurpose(o domain.ImageOrder) string { return "Рисунок №" + o.ID }
+func invoicePurpose(o domain.ImageOrder) string { return "Рисунок №" + o.Number() }
 
 func (p apiInvoice) matches(o domain.ImageOrder) bool {
 	return p.ID > 0 && p.ProviderID == o.ProviderID && p.Amount == o.Quote.Amount &&

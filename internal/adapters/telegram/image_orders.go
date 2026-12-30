@@ -380,7 +380,7 @@ func (c *Client) ShowOffer(ctx context.Context, order domain.ImageOrder) (int64,
 			{{Text: "Отменить заказ", CallbackData: cancel}},
 		}}
 	}
-	text, entities := imageCard(order.ID, text)
+	text, entities := imageCard(order.Number(), text)
 	request := sendMessageRequest{
 		ChatID:          order.Key.ChatID,
 		Text:            text,
@@ -425,6 +425,37 @@ func invoiceKeyboard(id int64) inlineKeyboardMarkup {
 	}}}}
 }
 
+func refundReason(code string) string {
+	switch code {
+	case "generation_timeout":
+		return "Не успел нарисовать за 2 минуты."
+	case "generation_blocked":
+		return "Сервис отклонил запрос. Попробуй изменить описание."
+	case "generation_rate_limit":
+		return "Слишком много запросов. Попробуй позже."
+	case "generation_empty":
+		return "Сервис не прислал картинку."
+	case "generation_too_large":
+		return "Картинка оказалась слишком большой."
+	case "generation_dimensions":
+		return "Картинка пришла в другом разрешении."
+	case "generation_invalid_jpeg":
+		return "Не удалось открыть готовую картинку."
+	case "quote_changed":
+		return "Комиссия изменилась."
+	case "file_unavailable", "delivery_failed":
+		return "Не удалось отправить фото."
+	case "delivery_timeout":
+		return "Telegram не подтвердил доставку фото."
+	case "start_expired":
+		return "Не успел начать заказ."
+	}
+	if strings.HasPrefix(code, "generation_") {
+		return "Не получилось нарисовать картинку."
+	}
+	return ""
+}
+
 func statusText(order domain.ImageOrder, privateRequest bool) string {
 	group := order.Key.ChatID < 0 && !privateRequest
 	total := (order.Quote.Amount + order.Quote.Fee).String()
@@ -453,21 +484,13 @@ func statusText(order domain.ImageOrder, privateRequest bool) string {
 			return "У бота пока не хватает BC для возврата. Повторю автоматически."
 		case "insufficient_reserve":
 			return "В резерве BOTX пока не хватает BC для возврата. Повторю автоматически."
-		case "generation_timeout":
-			return "Не успел нарисовать за 2 минуты. Возвращаю " + total + " BC."
-		case "generation_failed":
-			return "Не получилось нарисовать. Возвращаю " + total + " BC."
-		case "quote_changed":
-			return "Комиссия изменилась. Возвращаю " + total + " BC."
-		case "file_unavailable", "delivery_timeout", "delivery_failed":
-			return "Не удалось отправить фото. Возвращаю " + total + " BC."
 		}
-		return "Возвращаю " + total + " BC."
+		return strings.TrimSpace(refundReason(order.Failure) + " Возвращаю " + total + " BC.")
 	case domain.Refunded:
 		if group {
 			return "Не удалось выполнить заказ. Подробности в личке по /draw_status."
 		}
-		text := total + " BC вернулись в кошелёк BOTX."
+		text := strings.TrimSpace(refundReason(order.Failure) + " " + total + " BC вернулись в кошелёк BOTX.")
 		if order.Invoice.ID == 0 {
 			text += " Лимит автосписаний не восстановился."
 		}
@@ -519,7 +542,7 @@ func (c *Client) UpdateOrder(ctx context.Context, order domain.ImageOrder) error
 		}
 		markup.InlineKeyboard = [][]inlineKeyboardButton{{{Text: "Отправить ещё раз", CallbackData: retry}}}
 	}
-	text, entities := imageCard(order.ID, statusText(order, order.Key.ChatID > 0))
+	text, entities := imageCard(order.Number(), statusText(order, order.Key.ChatID > 0))
 	request := editMessageRequest{
 		ChatID: order.Key.ChatID, MessageID: order.CardID, Text: text,
 		Entities: entities, ReplyMarkup: markup,

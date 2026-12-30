@@ -62,6 +62,11 @@ type ImageResult struct {
 	InputTokens, OutputTokens int64
 }
 
+// ImageGenerationError contains only a diagnostic code safe to store with an order.
+type ImageGenerationError string
+
+func (e ImageGenerationError) Error() string { return string(e) }
+
 type ImageGenerator interface {
 	Generate(context.Context, string, domain.ImageSpec, string) (ImageResult, error)
 }
@@ -367,6 +372,10 @@ func (j ImageJobs) generate(ctx context.Context, o domain.ImageOrder) error {
 	cancel()
 	if timedOut {
 		return j.finish(ctx, running, domain.RefundDue, "generation_timeout")
+	}
+	var failure ImageGenerationError
+	if errors.As(err, &failure) {
+		return j.finish(ctx, running, domain.RefundDue, string(failure))
 	}
 	if err != nil || len(result.JPEG) == 0 || len(result.JPEG) > domain.MaxJPEGBytes {
 		return j.finish(ctx, running, domain.RefundDue, "generation_failed")

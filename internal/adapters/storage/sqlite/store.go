@@ -189,6 +189,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		"migrations/001_initial.sql", "migrations/002_model_contexts.sql",
 		"migrations/003_archive_order.sql", "migrations/004_authors.sql",
 		"migrations/005_image_orders.sql", "migrations/006_image_invoices.sql",
+		"migrations/007_image_order_numbers.sql",
 	} {
 		migrationVersion := version + 1
 		var applied int64

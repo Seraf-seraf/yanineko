@@ -16,6 +16,26 @@ import (
 	_ "turso.tech/database/tursogo"
 )
 
+func TestImageOrderNumberCollisionKeepsOriginalOrder(t *testing.T) {
+	ctx := t.Context()
+	store := openImageTestStore(t, ":memory:")
+	first := imageTestOrder("original-order", 1, 2001, time.Now())
+	first.PublicNumber = "HG23NZ"
+	if _, err := store.CreateImage(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	other := imageTestOrder("another-order", first.BotID, 2002, first.CreatedAt)
+	other.SourceID++
+	other.PublicNumber = first.PublicNumber
+	if _, err := store.CreateImage(ctx, other); !errors.Is(err, app.ErrOrderNumberTaken) {
+		t.Fatalf("number conflict = %v", err)
+	}
+	original, err := store.ImageByID(ctx, first.BotID, "hg23nz")
+	if err != nil || original.ID != first.ID {
+		t.Fatalf("original order = %q, err = %v", original.ID, err)
+	}
+}
+
 func TestImageOrderMigrationAndCAS(t *testing.T) {
 	ctx := context.Background()
 	store := openImageTestStore(t, ":memory:")
