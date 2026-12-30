@@ -237,7 +237,12 @@ func (s *Store) Begin(ctx context.Context, incoming domain.Incoming, leaseDurati
 		return app.BeginResult{}, err
 	}
 	if exists && existingKey != incoming.Key {
-		return app.BeginResult{}, ErrUpdateConflict
+		// Older versions scoped all group replies by message_thread_id. Only
+		// recover an existing update. matchesIncoming still verifies its identity.
+		if incoming.Key.ChatID != existingKey.ChatID || incoming.Key.ThreadID != 0 {
+			return app.BeginResult{}, ErrUpdateConflict
+		}
+		incoming.Key = existingKey
 	}
 	owner, err := ownerToken()
 	if err != nil {

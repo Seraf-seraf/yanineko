@@ -231,12 +231,13 @@ func incoming(update Update, message *Message, kind domain.MessageKind) domain.I
 		text = "Пользователь отправил изображение или анимацию."
 	}
 	return domain.Incoming{
-		UpdateID:  update.ID,
-		Key:       domain.ConversationKey{ChatID: message.Chat.ID, ThreadID: message.ThreadID},
-		MessageID: message.ID,
-		Text:      text,
-		Kind:      kind,
-		Author:    &domain.Author{ID: message.From.ID, Username: message.From.Username, Name: strings.TrimSpace(message.From.FirstName + " " + message.From.LastName)},
+		UpdateID:       update.ID,
+		Key:            conversationKey(message),
+		AllowProposals: kind == domain.MessageText && message.Caption == "" && !hasMedia(message),
+		MessageID:      message.ID,
+		Text:           text,
+		Kind:           kind,
+		Author:         &domain.Author{ID: message.From.ID, Username: message.From.Username, Name: strings.TrimSpace(message.From.FirstName + " " + message.From.LastName)},
 	}
 }
 
@@ -397,4 +398,14 @@ func entityText(text string, offset, length int) (string, bool) {
 		return "", false
 	}
 	return string(runes[startRune:endRune]), true
+}
+
+// A reply can have a message_thread_id even in a group without topics.
+// Only a topic changes where Telegram should deliver the reply.
+func conversationKey(message *Message) domain.ConversationKey {
+	key := domain.ConversationKey{ChatID: message.Chat.ID}
+	if message.IsTopicMessage {
+		key.ThreadID = message.ThreadID
+	}
+	return key
 }

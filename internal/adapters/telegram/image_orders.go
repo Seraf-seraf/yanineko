@@ -88,7 +88,7 @@ func imageCommand(message *Message) (string, string, string, bool) {
 // ProcessImage handles /draw, /draw_status, and callbacks from image cards.
 // enabled only controls new orders and selection. Existing order recovery
 // actions remain available.
-func (c *Client) ProcessImage(ctx context.Context, update Update, username string, orders app.ImageOrders, enabled bool) (bool, error) {
+func (c *Client) ProcessImage(ctx context.Context, update Update, username string, orders app.ImageOrders, enabled bool, process func(context.Context, domain.Incoming) error) (bool, error) {
 	if !IsImageUpdate(update) {
 		return false, nil
 	}
@@ -106,7 +106,7 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 	if target != "" && !strings.EqualFold(target, username) {
 		return ignore("command_for_other_bot")
 	}
-	if message.From == nil || message.From.IsBot || message.SenderChat != nil {
+	if message.From == nil || message.From.ID <= 0 || message.From.IsBot || message.SenderChat != nil {
 		return ignore("ineligible_sender")
 	}
 	if !eligibleImageChat(message) {
@@ -133,25 +133,14 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 			stage.Outcome(ctx, "rejected", "reason", "missing_prompt")
 			return true, c.sendImageReply(ctx, message, "Что нарисовать? Например, /draw Кошка на крыше")
 		}
-		incoming := domain.Incoming{
-			UpdateID:  update.ID,
-			Key:       imageChatKey(message),
-			MessageID: message.ID,
-			Text:      args,
-			Kind:      domain.MessageText,
-			Author: &domain.Author{ID: message.From.ID, Username: message.From.Username,
-				Name: strings.TrimSpace(message.From.FirstName + " " + message.From.LastName)},
-		}
-		order, err := orders.Offer(ctx, incoming)
-		if err != nil {
-			if errors.Is(err, app.ErrActiveOrder) {
-				stage.Outcome(ctx, "rejected", "reason", "active_order")
-				return true, c.sendImageReply(ctx, message, "У тебя уже есть заказ. Проверь его через /draw_status.")
-			}
-			stage.Fail(ctx, "offer_failed")
+		in := incoming(update, message, domain.MessageText)
+		in.Text = args
+		in.RequestedTool = app.ImageToolName
+		if err := process(ctx, in); err != nil {
+			stage.Fail(ctx, "draw_request_failed")
 			return true, err
 		}
-		stage.Outcome(ctx, "stored", "order_id", order.ID, "state", order.State)
+		stage.Complete(ctx)
 		return true, nil
 	case "draw_status":
 		stage.Outcome(ctx, "status_requested")
@@ -159,7 +148,7 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 		if orderID == "" || strings.ContainsAny(orderID, " \t\r\n") {
 			return true, c.sendImageReply(ctx, message, "Нажми на номер заказа в карточке и вставь его через пробел после /draw_status.")
 		}
-		order, err := orders.Status(ctx, orderID, message.From.ID, imageChatKey(message))
+		order, err := orders.Status(ctx, orderID, message.From.ID, conversationKey(message))
 		if errors.Is(err, app.ErrOrderNotFound) || errors.Is(err, app.ErrForeignOrder) {
 			return true, c.sendImageReply(ctx, message, "Заказ не найден.")
 		}
@@ -174,7 +163,7 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 		if private && order.AwaitingPayment() {
 			button := invoiceKeyboard(order.Invoice.ID)
 			_, err := c.sendMessage(ctx, domain.Outgoing{
-				Key: imageChatKey(message), ReplyToMessageID: message.ID, Text: text,
+				Key: conversationKey(message), ReplyToMessageID: message.ID, Text: text,
 			}, &button)
 			return true, err
 		}
@@ -193,19 +182,9 @@ func eligibleImageChat(message *Message) bool {
 	}
 }
 
-// A reply to /draw can have a message_thread_id even in a group without topics.
-// Only a topic changes where Telegram should send the card and the picture.
-func imageChatKey(message *Message) domain.ConversationKey {
-	key := domain.ConversationKey{ChatID: message.Chat.ID}
-	if message.IsTopicMessage {
-		key.ThreadID = message.ThreadID
-	}
-	return key
-}
-
 func (c *Client) sendImageReply(ctx context.Context, message *Message, text string) error {
 	_, err := c.Send(ctx, domain.Outgoing{
-		Key:              imageChatKey(message),
+		Key:              conversationKey(message),
 		ReplyToMessageID: message.ID,
 		Text:             text,
 	})
@@ -232,7 +211,7 @@ func (c *Client) processImageCallback(ctx context.Context, update Update, orders
 	action := domain.ImageAction{
 		ID:       callback.orderID,
 		AuthorID: query.From.ID,
-		Key:      imageChatKey(message),
+		Key:      conversationKey(message),
 		CardID:   message.ID,
 		Version:  callback.version,
 	}

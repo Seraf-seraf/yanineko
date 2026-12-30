@@ -135,3 +135,21 @@ func TestClassifyIgnoresUnaddressedGroupSticker(t *testing.T) {
 		t.Fatal("test sticker setup is invalid")
 	}
 }
+
+func TestReplyThreadOnlyScopesActualTopics(t *testing.T) {
+	msg := &Message{ID: 20, ThreadID: 6, Chat: Chat{ID: -11, Type: "supergroup"}, From: &User{ID: 12}, Text: "нарисуй себя", ReplyToMessage: &Message{From: &User{ID: 99, IsBot: true}}}
+	update := Update{ID: 24, Message: msg}
+	in, ok := Classify(update, 99, "bot")
+	if !ok || in.Key.ThreadID != 0 || !in.AllowProposals {
+		t.Fatalf("ordinary reply: %+v", in)
+	}
+	msg.IsTopicMessage = true
+	in, ok = Classify(update, 99, "bot")
+	if !ok || in.Key.ThreadID != 6 {
+		t.Fatalf("topic reply: %+v", in)
+	}
+	msg.Photo = []PhotoSize{{FileID: "photo"}}
+	if in, ok = Classify(update, 99, "bot"); !ok || in.AllowProposals {
+		t.Fatal("attachment enables a paid action")
+	}
+}

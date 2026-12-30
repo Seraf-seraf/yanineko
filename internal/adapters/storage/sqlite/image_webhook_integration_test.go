@@ -41,6 +41,7 @@ func (r testTelegramRoute) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 type imageHTTP struct {
+	responseCalls          int
 	t                      *testing.T
 	db                     *sql.DB
 	scenario               string
@@ -97,6 +98,31 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(object{"requestId": h.refundKey, "kind": "refund", "status": "confirmed", "operationId": "4", "originalOperationId": "3", "amountMinor": "24876", "rate": "0.5", "feeMinor": "124", "totalMinor": "25000"})
 	}
 	switch {
+	case strings.HasSuffix(path, "/responses/input_tokens"):
+		send(object{"input_tokens": 123})
+	case strings.HasSuffix(path, "/responses"):
+		var req struct {
+			Instructions string                  `json:"instructions"`
+			Input        json.RawMessage         `json:"input"`
+			ToolChoice   string                  `json:"tool_choice"`
+			Tools        []struct{ Name string } `json:"tools"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			h.t.Error(err)
+			return
+		}
+		choice := "required"
+		if h.scenario == "portrait" {
+			choice = "auto"
+		}
+		if req.ToolChoice != choice || len(req.Tools) != 1 || req.Tools[0].Name != app.ImageToolName || !strings.Contains(req.Instructions, "Рыжая лётчица") ||
+			strings.Count(string(req.Input), "с котом") != 1 {
+			h.t.Errorf("wrong role, tool or input: %+v", req)
+		}
+		h.responseCalls++
+		send(object{"id": "turn", "model": "test", "status": "completed", "output": []object{
+			{"type": "function_call", "name": app.ImageToolName, "call_id": "proposal", "arguments": `{"scene":"Рыжая лётчица за столом с котом.","subject_ids":["self"]}`},
+		}})
 	case strings.HasSuffix(path, "/sendMessage"):
 		var msg struct {
 			Text   string
@@ -290,8 +316,8 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if h.scenario == "portrait" {
 			size = "720x1280"
 		}
-		if cmd["size"] != size || cmd["prompt"] != "кот" {
-			h.t.Error("wrong specification")
+		if cmd["size"] != size || cmd["prompt"] != "Рыжая лётчица за столом с котом." {
+			h.t.Errorf("wrong specification: size=%v prompt=%v", cmd["size"], cmd["prompt"])
 		}
 		data := h.picture
 		if h.scenario == "invalid image" || h.scenario == "unknown refund" || h.scenario == "invoice refund" {
@@ -311,7 +337,7 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer f.Close()
 		got, err := io.ReadAll(f)
-		if err != nil || !bytes.Equal(got, h.picture) || r.FormValue("chat_id") != "-12" || r.FormValue("message_thread_id") != "6" {
+		if err != nil || !bytes.Equal(got, h.picture) || r.FormValue("chat_id") != "-12" || r.FormValue("message_thread_id") != "6" || !strings.Contains(r.FormValue("reply_parameters"), `"message_id":50`) {
 			h.t.Error("incorrect Telegram delivery")
 		}
 		if h.scenario == "unknown delivery" {
@@ -418,14 +444,26 @@ func TestImageOrderEndToEnd(t *testing.T) {
 				jobs.Generator = lateImage{generator, &now}
 			}
 			enabled := true
+			service := app.Service{
+				SystemPrompt: "private rules",
+				Persona:      domain.Persona{ID: "pilot", SelfID: "mira", Subject: "Мира", Summary: "Рыжая лётчица"},
+				Store:        store, Messenger: tg, Responder: openaiadapter.New("test", "test", "low", server.URL+"/v1"),
+				Tools: []app.Tool{app.ImageTool(orders, store)},
+			}
 			ordinary := 0
 			handler := webhook.Handler{
 				Config:      config.Config{TelegramBotID: integrationBotID, TelegramWebhookSecret: integrationWebhookSecret},
 				BotUsername: func(context.Context) (string, error) { return "yanineko", nil },
 				ProcessImage: func(ctx context.Context, u telegram.Update, name string) (bool, error) {
-					return tg.ProcessImage(ctx, u, name, orders, enabled)
+					return tg.ProcessImage(ctx, u, name, orders, enabled, service.Handle)
 				},
-				Process: func(context.Context, domain.Incoming) error { ordinary++; return nil },
+				Process: func(ctx context.Context, in domain.Incoming) error {
+					if enabled {
+						return service.Handle(ctx, in)
+					}
+					ordinary++
+					return nil
+				},
 			}
 			post := func(body string) {
 				t.Helper()
@@ -444,15 +482,22 @@ func TestImageOrderEndToEnd(t *testing.T) {
 					t.Fatalf("worker step = %v err %v", ok, err)
 				}
 			}
-			draw := `{"update_id":42,"message":{"message_id":50,"chat":{"type":"supergroup","id":-12},"from":{"id":300},"message_thread_id":6,"is_topic_message":true,"text":"/draw@yanineko кот","entities":[{"type":"bot_command","offset":0,"length":14}]}}`
+			draw := `{"update_id":42,"message":{"message_id":50,"chat":{"type":"supergroup","id":-12},"from":{"id":300},"message_thread_id":6,"is_topic_message":true,"text":"/draw@yanineko себя с котом","entities":[{"type":"bot_command","offset":0,"length":14}]}}`
+			if tc.name == "portrait" {
+				draw = `{"update_id":42,"message":{"message_id":50,"chat":{"type":"supergroup","id":-12},"from":{"id":300},"message_thread_id":6,"is_topic_message":true,"text":"@yanineko нарисуй себя с котом","entities":[{"type":"mention","offset":0,"length":9}]}}`
+			}
 			post(draw)
 			post(draw)
+			service.Persona = domain.Persona{ID: "new", Subject: "Другой персонаж"}
 			step()
 			var id string
 			if err := db.QueryRow("SELECT id FROM image_orders WHERE state='offered'").Scan(&id); err != nil {
 				t.Fatal(err)
 			}
 			api.mu.Lock()
+			if api.responseCalls != 1 || len(api.events) != 0 {
+				t.Errorf("before confirmation: model turns %d events %v", api.responseCalls, api.events)
+			}
 			buttons := slices.Clone(api.buttons)
 			cancel := api.cancel
 			number := strings.TrimPrefix(api.cardHeader, "Заказ №")

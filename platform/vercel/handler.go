@@ -60,52 +60,53 @@ func Handler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	open := func(ctx context.Context) (*sqlite.Store, error) {
+		return sqlite.Open(ctx, cfg.TursoDatabaseURL, cfg.TursoAuthToken)
+	}
+	build := func(store *sqlite.Store) app.Service {
+		return chatService(cfg, store, telegramClient, responder, memory)
+	}
 	handler := webhook.Handler{
-		Config:      cfg,
-		BotUsername: telegramClient.GetMe,
-		LoadMedia:   telegramClient.LoadMedia,
-		ProcessImage: imageUpdates(cfg, telegramClient, func(ctx context.Context) (app.ImageOrderStore, func(), error) {
-			store, err := sqlite.Open(ctx, cfg.TursoDatabaseURL, cfg.TursoAuthToken)
-			if err != nil {
-				return nil, nil, err
-			}
-			return store, func() { _ = store.Close() }, nil
-		}),
+		Config:       cfg,
+		BotUsername:  telegramClient.GetMe,
+		LoadMedia:    telegramClient.LoadMedia,
+		ProcessImage: imageUpdates(cfg, telegramClient, open, build),
 		Process: func(ctx context.Context, incoming domain.Incoming) error {
-			store, err := sqlite.Open(ctx, cfg.TursoDatabaseURL, cfg.TursoAuthToken)
+			store, err := open(ctx)
 			if err != nil {
 				slog.ErrorContext(ctx, "conversation store unavailable", "event", "stage_failed", "update_id", incoming.UpdateID, "phase", "storage_open", "code", "storage_open_failed")
 				return err
 			}
 			defer store.Close()
-			service := app.Service{
-				SystemPrompt:   cfg.SystemPrompt,
-				Persona:        memory.Persona(),
-				Store:          store,
-				Responder:      responder,
-				MediaDescriber: responder,
-				Tools:          []app.Tool{app.MemoryTool(memory.Lookup)},
-				Messenger:      telegramClient,
-			}
-			return service.Handle(ctx, incoming)
+			return build(store).Handle(ctx, incoming)
 		},
 	}
 	handler.ServeHTTP(w, r)
 }
 
-func imageUpdates(cfg config.Config, client *telegram.Client, open func(context.Context) (app.ImageOrderStore, func(), error)) func(context.Context, telegram.Update, string) (bool, error) {
+func chatService(cfg config.Config, store *sqlite.Store, client *telegram.Client, responder *openaiadapter.Client, memory *knowledge.Index) app.Service {
+	tools := []app.Tool{app.MemoryTool(memory.Lookup)}
+	if cfg.ImageOrdersEnabled {
+		orders := app.ImageOrders{Store: store, BotID: cfg.TelegramBotID}
+		tools = append(tools, app.ImageTool(orders, store))
+	}
+	return app.Service{SystemPrompt: cfg.SystemPrompt, Persona: memory.Persona(), Store: store,
+		Responder: responder, MediaDescriber: responder, Tools: tools, Messenger: client}
+}
+
+func imageUpdates(cfg config.Config, client *telegram.Client, open func(context.Context) (*sqlite.Store, error), build func(*sqlite.Store) app.Service) func(context.Context, telegram.Update, string) (bool, error) {
 	return func(ctx context.Context, update telegram.Update, username string) (bool, error) {
 		if !cfg.ImageOrdersEnabled && telegram.IsImageOffer(update) {
 			observability.Start(ctx, update.ID, "image_command").Outcome(ctx, "ignored", "reason", "orders_disabled")
 			return true, nil
 		}
-		store, closeStore, err := open(ctx)
+		store, err := open(ctx)
 		if err != nil {
 			observability.Start(ctx, update.ID, "image_command").Fail(ctx, "storage_open_failed")
 			return true, err
 		}
-		defer closeStore()
+		defer store.Close()
 		orders := app.ImageOrders{Store: store, BotID: cfg.TelegramBotID}
-		return client.ProcessImage(ctx, update, username, orders, cfg.ImageOrdersEnabled)
+		return client.ProcessImage(ctx, update, username, orders, cfg.ImageOrdersEnabled, build(store).Handle)
 	}
 }

@@ -279,6 +279,7 @@ func integrationMessage(messageID int64, chat telegram.Chat, text string, entiti
 		Entities:       entities,
 		ReplyToMessage: reply,
 		ThreadID:       threadID,
+		IsTopicMessage: threadID != 0,
 	}
 }
 
@@ -331,5 +332,21 @@ func TestProfileSwitchKeepsSeparateHistories(t *testing.T) {
 	var raw string
 	if err := store.db.QueryRow("SELECT input_text FROM processed_updates WHERE update_id=4").Scan(&raw); err != nil || raw != "" {
 		t.Fatalf("unredacted command: %q %v", raw, err)
+	}
+}
+
+func TestRetryAfterReplyThreadNormalization(t *testing.T) {
+	store := openImageTestStore(t, ":memory:")
+	message := sampleIncoming(150, -222, domain.MessageText, "привет")
+	message.Author = &domain.Author{ID: 55}
+	message.Key.ThreadID = 13
+	claim := beginClaimed(t, t.Context(), store, message)
+	if err := store.CommitResponse(t.Context(), claim, "привет", testModelContext()); err != nil {
+		t.Fatal(err)
+	}
+	message.Key.ThreadID = 0
+	repeated, err := store.Begin(t.Context(), message, app.ConversationLeaseDuration)
+	if err != nil || repeated.Status != app.BeginReady || repeated.Claim.Incoming.Key != claim.Incoming.Key {
+		t.Fatalf("lost existing delivery %+v %v", repeated, err)
 	}
 }

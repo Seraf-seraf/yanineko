@@ -64,7 +64,7 @@ func (s *imageOrderStore) ImagePaymentsPaused(context.Context, int64) (bool, err
 	return false, nil
 }
 
-func TestProcessImageCreatesPrivateDraftAndConsumesUnaddressedGroupCommand(t *testing.T) {
+func TestProcessImageRoutesDrawAndConsumesUnaddressedGroupCommand(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
@@ -80,17 +80,17 @@ func TestProcessImageCreatesPrivateDraftAndConsumesUnaddressedGroupCommand(t *te
 		ID: 22, Chat: Chat{ID: 55, Type: "private"}, From: &User{ID: 55, Username: "owner"},
 		Text: "/draw@Yani_Neko_Bot Кошка на крыше", Entities: []Entity{{Type: "bot_command", Offset: 0, Length: len("/draw@Yani_Neko_Bot")}},
 	}}
-	handled, err := client.ProcessImage(context.Background(), private, "yani_neko_bot", orders, true)
+	var requests []domain.Incoming
+	process := func(_ context.Context, in domain.Incoming) error { requests = append(requests, in); return nil }
+	handled, err := client.ProcessImage(context.Background(), private, "yani_neko_bot", orders, true, process)
 	if err != nil || !handled {
 		t.Fatalf("ProcessImage(private) = (%t, %v)", handled, err)
 	}
-	if store.createCount != 1 || store.order.AuthorID != 55 || store.order.Key.ChatID != 55 ||
-		store.order.Prompt != "Кошка на крыше" || store.order.State != domain.Draft {
-		t.Fatalf("stored order = %#v", store.order)
+	if len(requests) != 1 || requests[0].RequestedTool != app.ImageToolName || requests[0].Author.ID != 55 || requests[0].Key.ChatID != 55 || !requests[0].AllowProposals || requests[0].Text != "Кошка на крыше" || store.createCount != 0 {
+		t.Fatalf("draw not delegated: %+v", requests)
 	}
-	if !strings.Contains(logs.String(), `"outcome":"stored"`) || !strings.Contains(logs.String(), store.order.ID) ||
-		strings.Contains(logs.String(), store.order.Prompt) || strings.Contains(logs.String(), private.Message.From.Username) {
-		t.Fatalf("unexpected order log: %s", logs.String())
+	if strings.Contains(logs.String(), requests[0].Text) || strings.Contains(logs.String(), private.Message.From.Username) {
+		t.Fatalf("unexpected log: %s", logs.String())
 	}
 	logs.Reset()
 
@@ -98,8 +98,8 @@ func TestProcessImageCreatesPrivateDraftAndConsumesUnaddressedGroupCommand(t *te
 		ID: 23, Chat: Chat{ID: -1001, Type: "supergroup"}, From: &User{ID: 77},
 		Text: "/draw без обращения", Entities: []Entity{{Type: "bot_command", Offset: 0, Length: 5}},
 	}}
-	handled, err = client.ProcessImage(context.Background(), group, "yani_neko_bot", orders, true)
-	if err != nil || !handled || store.createCount != 1 {
+	handled, err = client.ProcessImage(context.Background(), group, "yani_neko_bot", orders, true, process)
+	if err != nil || !handled || len(requests) != 1 {
 		t.Fatalf("unaddressed group command = (%t, %v), created %d orders", handled, err, store.createCount)
 	}
 	if !strings.Contains(logs.String(), `"reason":"group_command_not_addressed"`) || strings.Contains(logs.String(), "без обращения") {
@@ -109,9 +109,9 @@ func TestProcessImageCreatesPrivateDraftAndConsumesUnaddressedGroupCommand(t *te
 	group.Message.ID++
 	group.Message.Text = "/draw @Yani_Neko_Bot Кошка на крыше"
 	group.Message.Entities = append(group.Message.Entities, Entity{Type: "mention", Offset: 6, Length: len("@Yani_Neko_Bot")})
-	handled, err = client.ProcessImage(t.Context(), group, "yani_neko_bot", orders, true)
-	if err != nil || !handled || store.createCount != 2 || store.order.Prompt != "Кошка на крыше" {
-		t.Fatal("addressed group command", handled, err, store.order.Prompt)
+	handled, err = client.ProcessImage(t.Context(), group, "yani_neko_bot", orders, true, process)
+	if err != nil || !handled || len(requests) != 2 || requests[1].Text != "Кошка на крыше" || requests[1].Author.ID != 77 {
+		t.Fatal("addressed group command", handled, err, requests)
 	}
 }
 
@@ -132,7 +132,7 @@ func TestDrawInPhotoCaptionPromptsWithoutCreatingOrder(t *testing.T) {
 	}
 	handled, err := newTestClient(server).ProcessImage(context.Background(), update, "", app.ImageOrders{
 		Store: store, BotID: testBotID,
-	}, true)
+	}, true, nil)
 	if err != nil || !handled || store.createCount != 0 || !strings.Contains(sent.Text, "нельзя прикреплять файлы") {
 		t.Fatalf("ProcessImage() = (%t, %v), created %d orders, sent %q", handled, err, store.createCount, sent.Text)
 	}
@@ -171,7 +171,7 @@ func TestDrawStatusKeepsGroupDetailsPrivateAndReturnsStoreErrors(t *testing.T) {
 			}}
 			handled, err := newTestClient(server).ProcessImage(context.Background(), update, "yani_neko_bot", app.ImageOrders{
 				Store: store, BotID: testBotID,
-			}, true)
+			}, true, nil)
 			if err != nil || !handled || !strings.Contains(sent.Text, test.wantText) || test.chatID < 0 && strings.Contains(sent.Text, "BC") {
 				t.Fatalf("ProcessImage() = (%t, %v), sent %q", handled, err, sent.Text)
 			}
@@ -190,7 +190,7 @@ func TestDrawStatusKeepsGroupDetailsPrivateAndReturnsStoreErrors(t *testing.T) {
 	_, err := newClient(testBotToken, testBotID, "https://api.telegram.org", &http.Client{Transport: transport}).
 		ProcessImage(context.Background(), update, "", app.ImageOrders{
 			Store: &imageOrderStore{readErr: readFailure}, BotID: testBotID,
-		}, true)
+		}, true, nil)
 	if !errors.Is(err, readFailure) {
 		t.Fatalf("storage error = %v, want preserved error", err)
 	}
@@ -262,7 +262,7 @@ func TestProcessImageCallbackChecksOwnerVersionAndFeatureFlag(t *testing.T) {
 			}
 			handled, err := client.ProcessImage(context.Background(), update, "", app.ImageOrders{
 				Store: store, BotID: testBotID,
-			}, test.enabled)
+			}, test.enabled, nil)
 			if err != nil || !handled || store.order.State != test.wantState || answer.CallbackQueryID != "callback-1" || answer.Text != test.wantAnswer || answer.ShowAlert != test.wantAlert {
 				t.Fatalf("ProcessImage = (%t, %v), state %s, answer %#v", handled, err, store.order.State, answer)
 			}
@@ -383,7 +383,7 @@ func TestDeclinedGroupOrderNumberOpensPrivateStatus(t *testing.T) {
 			Text: "/draw_status " + number, Entities: []Entity{{Type: "bot_command", Length: len("/draw_status")}},
 		}}
 		orders := app.ImageOrders{Store: store, BotID: testBotID}
-		if _, err := client.ProcessImage(t.Context(), update, "", orders, true); err != nil {
+		if _, err := client.ProcessImage(t.Context(), update, "", orders, true, nil); err != nil {
 			t.Fatal(err)
 		}
 		if userID == store.order.AuthorID {
