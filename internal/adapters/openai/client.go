@@ -125,6 +125,14 @@ func (c *Client) Respond(ctx context.Context, request domain.AgentRequest, avail
 			observability.Start(ctx, request.UpdateID, "response_validation").Fail(ctx, "incomplete_response", "response_status", responseStatus(response))
 			return domain.AgentResult{}, ErrIncompleteResponse
 		}
+		for _, item := range response.Output {
+			for _, part := range item.Content {
+				if part.Type == "refusal" {
+					turnStage.Outcome(ctx, "refused", "response_call_count", responseCalls)
+					return domain.AgentResult{Refused: true}, nil
+				}
+			}
+		}
 		var modelOutput []responses.ResponseInputItemUnionParam
 		if err := appendResponseOutput(&modelOutput, response.Output); err != nil {
 			observability.Start(ctx, request.UpdateID, "response_output_validation").Fail(ctx, "invalid_response_output")

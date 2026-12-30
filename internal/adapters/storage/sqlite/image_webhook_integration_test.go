@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -594,6 +595,54 @@ func TestImageOrderEndToEnd(t *testing.T) {
 				if err := db.QueryRow("SELECT count(*) FROM image_order_operations WHERE purpose='purchase' AND attempt=1 AND status='rejected' AND rejection IN ('permission_denied','permission_budget')").Scan(&rejected); err != nil || rejected != 1 || o.Purchase.Attempt != 2 {
 					t.Fatal("first refusal or invoice was lost", err)
 				}
+			}
+		})
+	}
+}
+
+func TestImageRequestEndsWithoutOrder(t *testing.T) {
+	for _, scenario := range []string{"refusal in chat", "refusal on command", "short deadline"} {
+		t.Run(scenario, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(r.URL.Path, "/input_tokens") {
+					_, _ = io.WriteString(w, `{"input_tokens":100}`)
+					return
+				}
+				calls.Add(1)
+				_, _ = io.WriteString(w, `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"provider message"}]}]}`)
+			}))
+			defer server.Close()
+			store := openImageTestStore(t, ":memory:")
+			messenger := &integrationMessenger{}
+			service := app.Service{SystemPrompt: "test", Persona: domain.Persona{ID: "default", Subject: "Мира"}, Store: store, Messenger: messenger,
+				Responder: openaiadapter.New("test", "model", "low", server.URL+"/v1"), Tools: []app.Tool{app.ImageTool(app.ImageOrders{Store: store, BotID: 123}, store)}}
+			in := sampleIncoming(81, 11, domain.MessageText, "нарисуй себя")
+			in.AllowProposals = true
+			in.Author = &domain.Author{ID: 22}
+			if scenario != "refusal in chat" {
+				in.RequestedTool = app.ImageToolName
+			}
+			ctx := t.Context()
+			expected := int32(1)
+			if scenario == "short deadline" {
+				short, cancel := context.WithTimeout(ctx, 5*time.Second)
+				defer cancel()
+				ctx = short
+				expected = 0
+			}
+			for range 2 {
+				if err := service.Handle(ctx, in); err != nil {
+					t.Errorf("retry requested: %v", err)
+				}
+			}
+			if calls.Load() != expected || len(messenger.sent) != 1 || strings.Contains(messenger.sent[0].Text, "provider message") {
+				t.Fatalf("model calls %d messages %v", calls.Load(), messenger.sent)
+			}
+			var n int
+			if err := store.db.QueryRow("SELECT COUNT(*) FROM image_orders").Scan(&n); err != nil || n != 0 {
+				t.Fatalf("orders=%d err=%v", n, err)
 			}
 		})
 	}

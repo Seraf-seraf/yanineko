@@ -232,13 +232,20 @@ func (s Service) processClaim(ctx context.Context, claim Claim) error {
 	historyStage.Complete(ctx, "message_count", len(history))
 	responseStage := observability.Start(ctx, claim.Incoming.UpdateID, "response_generation")
 	responseContext := ctx
-	var cancelResponse context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		cutoff := deadline.Add(-ResponseSaveMargin)
+		if !time.Now().Before(cutoff) {
+			responseStage.Outcome(ctx, "insufficient_time")
+			return s.notice(ctx, claim, "Не успеваю ответить. Попробуй ещё раз.")
+		}
+		var cancel context.CancelFunc
+		responseContext, cancel = context.WithDeadline(ctx, cutoff)
+		defer cancel()
+	}
 	if len(claim.Incoming.Images) > 0 {
-		responseContext, cancelResponse = context.WithTimeout(ctx, MediaResponseTimeout)
-		defer cancelResponse()
-	} else if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > ResponseSaveMargin {
-		responseContext, cancelResponse = context.WithDeadline(ctx, deadline.Add(-ResponseSaveMargin))
-		defer cancelResponse()
+		var cancel context.CancelFunc
+		responseContext, cancel = context.WithTimeout(responseContext, MediaResponseTimeout)
+		defer cancel()
 	}
 	instructions := s.instructions()
 	if required != "" {
@@ -259,6 +266,9 @@ func (s Service) processClaim(ctx context.Context, claim Claim) error {
 		return s.abort(ctx, claim, errors.Join(errors.New("response generation failed"), err))
 	}
 	responseStage.Complete(ctx)
+	if result.Refused {
+		return s.notice(ctx, claim, "Не могу выполнить эту просьбу.")
+	}
 	if result.Proposal != nil {
 		err := turn.commit(ctx, claim, *result.Proposal)
 		if errors.Is(err, ErrInvalidToolCall) {

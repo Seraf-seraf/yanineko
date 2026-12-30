@@ -22,6 +22,7 @@ type AgentRequest struct {
 }
 
 type AgentResult struct {
+	Refused   bool
 	Proposal  *ToolCall
 	Text      string
 	ItemsJSON json.RawMessage
