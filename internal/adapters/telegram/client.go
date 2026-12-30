@@ -42,6 +42,7 @@ type sendMessageRequest struct {
 	ChatID          int64                 `json:"chat_id"`
 	MessageThreadID int64                 `json:"message_thread_id,omitempty"`
 	Text            string                `json:"text"`
+	Entities        []Entity              `json:"entities,omitempty"`
 	ReplyParameters replyParameters       `json:"reply_parameters"`
 	ReplyMarkup     *inlineKeyboardMarkup `json:"reply_markup,omitempty"`
 }
@@ -52,7 +53,8 @@ type inlineKeyboardMarkup struct {
 
 type inlineKeyboardButton struct {
 	Text         string `json:"text"`
-	CallbackData string `json:"callback_data"`
+	CallbackData string `json:"callback_data,omitempty"`
+	URL          string `json:"url,omitempty"`
 }
 
 type apiEnvelope struct {
@@ -119,14 +121,19 @@ func (c *Client) GetMe(ctx context.Context) (string, error) {
 }
 
 func (c *Client) Send(ctx context.Context, outgoing domain.Outgoing) (int64, error) {
+	return c.sendMessage(ctx, outgoing, nil)
+}
+
+func (c *Client) sendMessage(ctx context.Context, outgoing domain.Outgoing, markup *inlineKeyboardMarkup) (int64, error) {
 	if c == nil || outgoing.Key.ChatID == 0 || outgoing.Key.ThreadID < 0 || outgoing.ReplyToMessageID <= 0 ||
 		!utf8.ValidString(outgoing.Text) || strings.TrimSpace(outgoing.Text) == "" || utf8.RuneCountInString(outgoing.Text) > MaxMessageRunes {
 		return 0, ErrInvalidTelegramRequest
 	}
 
 	request := sendMessageRequest{
-		ChatID: outgoing.Key.ChatID,
-		Text:   outgoing.Text,
+		ChatID:      outgoing.Key.ChatID,
+		Text:        outgoing.Text,
+		ReplyMarkup: markup,
 		ReplyParameters: replyParameters{
 			MessageID:                outgoing.ReplyToMessageID,
 			AllowSendingWithoutReply: true,
@@ -152,7 +159,7 @@ func (c *Client) call(ctx context.Context, method string, requestBody any, resul
 func (c *Client) callWithTimeout(ctx context.Context, method string, requestBody any, result any, timeout time.Duration) error {
 	if c == nil || c.httpClient == nil || c.baseURL == "" || !validBotToken(c.token, c.expectedBotID) ||
 		(method != "getMe" && method != "sendMessage" && method != "getFile" && method != "editMessageText" &&
-			method != "answerCallbackQuery" && method != "sendDocument") {
+			method != "answerCallbackQuery" && method != "sendPhoto") {
 		return ErrInvalidTelegramRequest
 	}
 
@@ -172,7 +179,7 @@ func (c *Client) callWithTimeout(ctx context.Context, method string, requestBody
 func (c *Client) callWithReader(ctx context.Context, method string, body io.Reader, contentType string, result any, timeout time.Duration) error {
 	if c == nil || c.httpClient == nil || c.baseURL == "" || !validBotToken(c.token, c.expectedBotID) ||
 		(method != "getMe" && method != "sendMessage" && method != "getFile" && method != "editMessageText" &&
-			method != "answerCallbackQuery" && method != "sendDocument") {
+			method != "answerCallbackQuery" && method != "sendPhoto") {
 		return ErrInvalidTelegramRequest
 	}
 	requestContext, cancel := context.WithTimeout(ctx, timeout)

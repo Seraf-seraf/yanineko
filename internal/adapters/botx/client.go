@@ -51,18 +51,19 @@ type apiQuote struct {
 }
 
 type apiResult struct {
-	RequestID           string    `json:"requestId"`
-	Kind                string    `json:"kind"`
-	Status              string    `json:"status"`
-	Code                string    `json:"code"`
-	OperationID         string    `json:"operationId"`
-	OriginalOperationID string    `json:"originalOperationId"`
-	RefundOperationID   string    `json:"refundOperationId"`
-	AmountMinor         string    `json:"amountMinor"`
-	FeeMinor            string    `json:"feeMinor"`
-	TotalMinor          string    `json:"totalMinor"`
-	Rate                string    `json:"rate"`
-	Quote               *apiQuote `json:"quote"`
+	RequestID           string      `json:"requestId"`
+	Kind                string      `json:"kind"`
+	Status              string      `json:"status"`
+	Code                string      `json:"code"`
+	OperationID         string      `json:"operationId"`
+	OriginalOperationID string      `json:"originalOperationId"`
+	RefundOperationID   string      `json:"refundOperationId"`
+	AmountMinor         string      `json:"amountMinor"`
+	FeeMinor            string      `json:"feeMinor"`
+	TotalMinor          string      `json:"totalMinor"`
+	Rate                string      `json:"rate"`
+	Quote               *apiQuote   `json:"quote"`
+	Payment             *apiInvoice `json:"payment"`
 }
 
 type apiOperation struct {
@@ -168,13 +169,21 @@ func (c *Client) ProviderID() int64 {
 }
 
 func (c *Client) Rate(ctx context.Context) (string, error) {
+	return c.rate(ctx, "transfer")
+}
+
+func (c *Client) InvoiceRate(ctx context.Context) (string, error) {
+	return c.rate(ctx, "payment")
+}
+
+func (c *Client) rate(ctx context.Context, kind string) (string, error) {
 	var rates map[string]string
 	if err := c.get(ctx, "/rates", &rates); err != nil {
 		return "", err
 	}
-	rate := rates["transfer"]
+	rate := rates[kind]
 	if rate == "" {
-		return "", errors.New("BOTX transfer rate is unavailable")
+		return "", errors.New("BOTX " + kind + " rate is unavailable")
 	}
 	return rate, nil
 }
@@ -183,7 +192,7 @@ func (c *Client) Purchase(ctx context.Context, order domain.ImageOrder, mode app
 	if mode != app.Submit && mode != app.Reconcile && mode != app.LookupOnly {
 		return app.PaymentResult{Status: app.PaymentRejected, Code: "invalid_request"}
 	}
-	if !validPurchase(order, c.providerID) {
+	if !order.Invoice.ExpiresAt.IsZero() || !validPurchase(order, c.providerID) {
 		return app.PaymentResult{Status: app.PaymentRejected, Code: "invalid_order"}
 	}
 	if mode != app.Submit {
@@ -221,10 +230,15 @@ func (c *Client) Purchase(ctx context.Context, order domain.ImageOrder, mode app
 }
 
 func validPurchase(order domain.ImageOrder, providerID int64) bool {
+	if providerID <= 0 || order.ProviderID != providerID || order.AuthorID <= 0 || order.ID == "" {
+		return false
+	}
+	if !order.Invoice.ExpiresAt.IsZero() {
+		return order.Purchase.RequestID == "yn_invoice_"+order.ID && order.Quote.Amount > 0 &&
+			(order.Purchase.OperationID == 0 || order.Invoice.ID > 0 && order.Invoice.PayerID > 0)
+	}
 	quote, quoteErr := domain.QuoteForTotal(order.Quote.Rate)
-	return providerID > 0 && order.ProviderID == providerID && order.AuthorID > 0 &&
-		quoteErr == nil && quote == order.Quote &&
-		order.ID != "" && order.Purchase.RequestID == "order_yn_"+order.ID
+	return quoteErr == nil && quote == order.Quote && order.Purchase.RequestID == "order_yn_"+order.ID
 }
 
 func (c *Client) submitPurchase(ctx context.Context, order domain.ImageOrder, initial bool) app.PaymentResult {
@@ -387,12 +401,15 @@ func (c *Client) refundResult(result apiResult, order domain.ImageOrder) app.Pay
 func refundTotalsMatch(amount, fee, total, rate string, order domain.ImageOrder) bool {
 	return amount == strconv.FormatInt(int64(order.Quote.Amount), 10) &&
 		fee == strconv.FormatInt(int64(order.Quote.Fee), 10) &&
-		total == strconv.FormatInt(int64(domain.ImagePrice), 10) && order.Quote.MatchesRate(rate)
+		total == strconv.FormatInt(int64(order.Quote.Amount+order.Quote.Fee), 10) && order.Quote.MatchesRate(rate)
 }
 
 func (c *Client) CheckPurchase(ctx context.Context, order domain.ImageOrder) app.PaymentResult {
 	if !validPurchase(order, c.providerID) || order.Purchase.OperationID <= 0 {
 		return app.PaymentResult{Status: app.PaymentRejected, Code: "invalid_order"}
+	}
+	if order.Invoice.ID > 0 {
+		return c.readInvoice(ctx, order)
 	}
 	original, err := c.operation(ctx, order.Purchase.OperationID)
 	if err != nil {

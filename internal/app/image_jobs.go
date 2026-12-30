@@ -33,19 +33,25 @@ const (
 	PaymentConfirmed
 	PaymentRejected
 	PaymentRefunded
+	PaymentOpen
 )
 
 // PaymentRefunded refers to a verified reversal of a previously confirmed purchase.
 type PaymentResult struct {
-	Status      PaymentStatus
-	OperationID int64
-	Code        string
-	RetryAfter  time.Duration
+	Status              PaymentStatus
+	OperationID         int64
+	OriginalOperationID int64
+	Code                string
+	RetryAfter          time.Duration
+	Invoice             domain.ImageInvoice
+	Receipt             domain.ImageQuote
 }
 
 type Billing interface {
 	Rate(context.Context) (string, error)
+	InvoiceRate(context.Context) (string, error)
 	Purchase(context.Context, domain.ImageOrder, CommandMode) PaymentResult
+	Invoice(context.Context, domain.ImageOrder) PaymentResult
 	Refund(context.Context, domain.ImageOrder, CommandMode) PaymentResult
 	// CheckPurchase checks history, not the original command, for a linked refund.
 	CheckPurchase(context.Context, domain.ImageOrder) PaymentResult
@@ -127,6 +133,12 @@ func (j ImageJobs) runStep(ctx context.Context, o domain.ImageOrder) error {
 		j.notify(ctx, cmd)
 		return j.charge(ctx, cmd, Submit)
 	case domain.Charging, domain.ChargeUnknown:
+		if !o.Invoice.ExpiresAt.IsZero() {
+			return j.invoice(ctx, o)
+		}
+		if o.Purchase.Rejection != "" {
+			return j.prepareInvoice(ctx, o)
+		}
 		mode := Reconcile
 		if !now.Before(o.StartBy) {
 			mode = LookupOnly
@@ -263,14 +275,15 @@ func (j ImageJobs) charge(ctx context.Context, o domain.ImageOrder, mode Command
 	cancel()
 	switch {
 	case r.Status == PaymentRejected:
-		next := transition(o, domain.Declined, j.now())
-		next.Purchase.Rejection = r.Code
-		next.Failure = r.Code
-		if err := j.save(ctx, o, next); err != nil {
-			return err
+		switch r.Code {
+		case "permission_denied", "permission_limit", "permission_budget":
+			// Persist the definitive refusal before starting a separate, payer-approved invoice.
+			next := transition(o, o.State, j.now())
+			next.Purchase.Rejection = r.Code
+			next.Failure = ""
+			return j.save(ctx, o, next)
 		}
-		j.notify(ctx, next)
-		return nil
+		return j.declinePayment(ctx, o, r.Code)
 	case r.Status == PaymentConfirmed && r.OperationID > 0:
 		next := transition(o, domain.Paid, j.now())
 		next.Purchase.OperationID = r.OperationID
@@ -279,6 +292,17 @@ func (j ImageJobs) charge(ctx context.Context, o domain.ImageOrder, mode Command
 	default:
 		return j.uncertain(ctx, o, domain.ChargeUnknown, r)
 	}
+}
+
+func (j ImageJobs) declinePayment(ctx context.Context, o domain.ImageOrder, code string) error {
+	next := transition(o, domain.Declined, j.now())
+	next.Purchase.Rejection = code
+	next.Failure = code
+	if err := j.save(ctx, o, next); err != nil {
+		return err
+	}
+	j.notify(ctx, next)
+	return nil
 }
 
 func (j ImageJobs) uncertain(ctx context.Context, o domain.ImageOrder, state domain.ImageState, r PaymentResult) error {
@@ -316,6 +340,9 @@ func (j ImageJobs) verify(ctx context.Context, o domain.ImageOrder) (bool, error
 }
 
 func (j ImageJobs) generate(ctx context.Context, o domain.ImageOrder) error {
+	if o.Quote.Amount+o.Quote.Fee != domain.ImagePrice {
+		return j.finish(ctx, o, domain.RefundDue, "quote_changed")
+	}
 	if !j.now().Before(o.StartBy) {
 		return j.finish(ctx, o, domain.RefundDue, "start_expired")
 	}

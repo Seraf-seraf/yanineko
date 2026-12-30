@@ -10,8 +10,6 @@ import (
 	"image/jpeg"
 	"io"
 	"log/slog"
-	"mime"
-	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -154,7 +152,7 @@ func TestDrawStatusKeepsGroupDetailsPrivateAndReturnsStoreErrors(t *testing.T) {
 		threadID int64
 		wantText string
 	}{
-		{name: "group", chatID: -1001, chatType: "supergroup", threadID: 8, wantText: "Обрабатываю заказ №abc."},
+		{name: "group", chatID: -1001, chatType: "supergroup", threadID: 8, wantText: "Обрабатываю заказ."},
 		{name: "private owner", chatID: 55, chatType: "private", wantText: "У бота пока не хватает BC"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -210,13 +208,13 @@ func TestProcessImageCallbackChecksOwnerVersionAndFeatureFlag(t *testing.T) {
 		wantAnswer string
 		wantAlert  bool
 	}{
-		{name: "owner", userID: 55, version: 3, enabled: true, wantState: domain.Queued, wantAnswer: "Проверяю оплату."},
-		{name: "reply in a group without topics", userID: 55, version: 3, enabled: true, wantState: domain.Queued, wantAnswer: "Проверяю оплату."},
+		{name: "owner", userID: 55, version: 3, enabled: true, wantState: domain.Queued},
+		{name: "reply in a group without topics", userID: 55, version: 3, enabled: true, wantState: domain.Queued},
 		{name: "other user", userID: 56, version: 3, enabled: true, wantState: domain.Offered, wantAnswer: "Это чужой заказ.", wantAlert: true},
-		{name: "double tap", userID: 55, version: 3, enabled: true, wantState: domain.Queued, wantAnswer: "Проверяю заказ №abc."},
+		{name: "double tap", userID: 55, version: 3, enabled: true, wantState: domain.Queued},
 		{name: "disabled", userID: 55, version: 3, enabled: false, wantState: domain.Offered, wantAnswer: "Генерация изображений сейчас недоступна.", wantAlert: true},
 		{name: "inaccessible message", userID: 55, version: 3, enabled: true, wantState: domain.Offered, wantAnswer: "Кнопка недоступна.", wantAlert: true},
-		{name: "first tap while card is sending", userID: 55, version: 3, enabled: true, wantState: domain.Offering, wantAnswer: "Кнопки пока недоступны. Попробуйте ещё раз через пару секунд."},
+		{name: "first tap while card is sending", userID: 55, version: 3, enabled: true, wantState: domain.Offering, wantAnswer: "Нажми ещё раз через пару секунд."},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
@@ -265,7 +263,7 @@ func TestProcessImageCallbackChecksOwnerVersionAndFeatureFlag(t *testing.T) {
 			handled, err := client.ProcessImage(context.Background(), update, "", app.ImageOrders{
 				Store: store, BotID: testBotID,
 			}, test.enabled)
-			if err != nil || !handled || store.order.State != test.wantState || answer.Text != test.wantAnswer || answer.ShowAlert != test.wantAlert {
+			if err != nil || !handled || store.order.State != test.wantState || answer.CallbackQueryID != "callback-1" || answer.Text != test.wantAnswer || answer.ShowAlert != test.wantAlert {
 				t.Fatalf("ProcessImage = (%t, %v), state %s, answer %#v", handled, err, store.order.State, answer)
 			}
 			if test.name == "owner" && store.order.Orientation != domain.Portrait {
@@ -296,10 +294,11 @@ func TestShowOfferUsesVersionedButtonsAndThread(t *testing.T) {
 	}
 	if request.ChatID != order.Key.ChatID || request.MessageThreadID != order.Key.ThreadID ||
 		request.ReplyParameters.MessageID != order.SourceID || !strings.Contains(request.Text, "250 BC") ||
-		!strings.Contains(request.Text, "1,24 BC — комиссия") ||
-		!strings.Contains(request.Text, "в эту группу") || request.ReplyMarkup == nil {
+		!strings.Contains(request.Text, "комиссию 1,24 BC") ||
+		!strings.Contains(request.Text, "все в группе") || request.ReplyMarkup == nil {
 		t.Fatalf("offer request = %#v", request)
 	}
+	copiedOrderNumber(t, request.Text, request.Entities, order.ID)
 	buttons := request.ReplyMarkup.InlineKeyboard
 	if len(buttons) != 3 || len(buttons[0]) != 1 || len(buttons[1]) != 1 || len(buttons[2]) != 1 {
 		t.Fatalf("keyboard rows = %#v", buttons)
@@ -330,6 +329,70 @@ func TestDeclinedOfferHasNoKeyboard(t *testing.T) {
 	}
 }
 
+func TestDeclinedGroupOrderNumberOpensPrivateStatus(t *testing.T) {
+	t.Parallel()
+
+	store := &imageOrderStore{order: domain.ImageOrder{
+		ID: "ab12cd34ef56ab12cd34ef56", BotID: testBotID, AuthorID: 55, CardID: 88,
+		Key: domain.ConversationKey{ChatID: -1001}, State: domain.Declined, Failure: "permission_denied",
+		Quote: domain.ImageQuote{Rate: "0.5", Amount: 24876, Fee: 124},
+	}}
+	var card editMessageRequest
+	var reply sendMessageRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var dst any = &reply
+		if strings.HasSuffix(r.URL.Path, "/editMessageText") {
+			dst = &card
+		}
+		if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+			t.Error(err)
+		}
+		_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":88}}`)
+	}))
+	defer server.Close()
+	client := newTestClient(server)
+	if err := client.UpdateOrder(t.Context(), store.order); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(card.Text, "/draw_status") || strings.Contains(card.Text, "разрешен") || strings.Contains(card.Text, "248,76") {
+		t.Fatalf("group status = %q", card.Text)
+	}
+	if len(card.ReplyMarkup.InlineKeyboard) != 0 {
+		t.Fatalf("declined order buttons = %+v", card.ReplyMarkup)
+	}
+	number := copiedOrderNumber(t, card.Text, card.Entities, store.order.ID)
+
+	for _, userID := range []int64{55, 56} {
+		update := Update{ID: userID, Message: &Message{
+			ID: 42, Chat: Chat{ID: userID, Type: "private"}, From: &User{ID: userID},
+			Text: "/draw_status " + number, Entities: []Entity{{Type: "bot_command", Length: len("/draw_status")}},
+		}}
+		orders := app.ImageOrders{Store: store, BotID: testBotID}
+		if _, err := client.ProcessImage(t.Context(), update, "", orders, true); err != nil {
+			t.Fatal(err)
+		}
+		if userID == store.order.AuthorID {
+			if !strings.Contains(reply.Text, "BOTX") || strings.Contains(reply.Text, number) || strings.Contains(reply.Text, "248,76") {
+				t.Fatalf("owner status = %q", reply.Text)
+			}
+		} else if reply.Text != "Заказ не найден." {
+			t.Fatalf("other user status = %q", reply.Text)
+		}
+	}
+}
+
+func copiedOrderNumber(t *testing.T, text string, entities []Entity, want string) string {
+	t.Helper()
+	if strings.Count(text, want) != 1 || len(entities) != 1 || entities[0].Type != "code" {
+		t.Fatalf("order number entities = %+v", entities)
+	}
+	number, ok := entityText(text, entities[0].Offset, entities[0].Length)
+	if !ok || number != want {
+		t.Fatalf("copied %q from %q, want %q", number, text, want)
+	}
+	return number
+}
+
 func TestUpdateUnknownDeliveryUsesCurrentVersion(t *testing.T) {
 	t.Parallel()
 
@@ -353,56 +416,38 @@ func TestUpdateUnknownDeliveryUsesCurrentVersion(t *testing.T) {
 	}
 }
 
-func TestSendImageUploadsValidatedJPEGWithChatAndThread(t *testing.T) {
+func TestSendImageRepliesToDrawWithPhotoInTopic(t *testing.T) {
 	t.Parallel()
 
-	data := testJPEG(t, 1280, 720)
-	var document []byte
-	var caption, chatID, threadID string
+	order := domain.ImageOrder{
+		ID: "ab14", State: domain.Sending, Orientation: domain.Landscape,
+		Key: domain.ConversationKey{ChatID: -1001, ThreadID: 7}, SourceID: 12, JPEG: testJPEG(t, 1280, 720),
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || mediaType != "multipart/form-data" {
-			t.Errorf("Content-Type = %q, err=%v", r.Header.Get("Content-Type"), err)
+		if !strings.HasSuffix(r.URL.Path, "/sendPhoto") {
+			t.Errorf("method = %q", r.URL.Path)
+		}
+		photo, _, err := r.FormFile("photo")
+		if err != nil {
+			t.Error(err)
 			return
 		}
-		reader := multipart.NewReader(r.Body, params["boundary"])
-		for {
-			part, err := reader.NextPart()
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			if err != nil {
-				t.Errorf("read multipart: %v", err)
-				return
-			}
-			value, _ := io.ReadAll(part)
-			switch part.FormName() {
-			case "document":
-				document = value
-			case "caption":
-				caption = string(value)
-			case "chat_id":
-				chatID = string(value)
-			case "message_thread_id":
-				threadID = string(value)
-			case "reply_parameters":
-				var reply replyParameters
-				if err := json.Unmarshal(value, &reply); err != nil || reply.MessageID != 12 {
-					t.Errorf("reply_parameters = %q, %v", value, err)
-				}
-			}
+		defer photo.Close()
+		data, err := io.ReadAll(photo)
+		if err != nil || !bytes.Equal(data, order.JPEG) {
+			t.Error("wrong photo", err)
+		}
+		var reply replyParameters
+		if err := json.Unmarshal([]byte(r.FormValue("reply_parameters")), &reply); err != nil ||
+			reply.MessageID != order.SourceID || reply.AllowSendingWithoutReply || r.FormValue("chat_id") != "-1001" ||
+			r.FormValue("message_thread_id") != "7" || r.FormValue("caption") != "" {
+			t.Errorf("unexpected photo parameters = %v", r.MultipartForm.Value)
 		}
 		_, _ = io.WriteString(w, `{"ok":true,"result":{"message_id":93}}`)
 	}))
 	defer server.Close()
-	order := domain.ImageOrder{
-		ID: "ab14", State: domain.Sending, Orientation: domain.Landscape,
-		Key: domain.ConversationKey{ChatID: -1001, ThreadID: 7}, SourceID: 12, JPEG: data,
-	}
-	messageID, err := newTestClient(server).SendImage(context.Background(), order)
-	if err != nil || messageID != 93 || !bytes.Equal(document, data) ||
-		caption != "Заказ №ab14" || chatID != "-1001" || threadID != "7" {
-		t.Fatalf("SendImage = (%d, %v), caption=%q chat=%s thread=%s bytes=%d", messageID, err, caption, chatID, threadID, len(document))
+	if id, err := newTestClient(server).SendImage(t.Context(), order); err != nil || id != 93 {
+		t.Fatalf("SendImage = (%d, %v)", id, err)
 	}
 }
 

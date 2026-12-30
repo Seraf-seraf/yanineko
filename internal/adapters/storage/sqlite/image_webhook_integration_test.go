@@ -53,6 +53,10 @@ type imageHTTP struct {
 	accessDenied           bool
 	available              domain.BCMinor
 	declined               bool
+	invoice                map[string]any
+	invoiceReads           int
+	cardHeader             string
+	statuses               []string
 }
 
 // Both shops compete for the same 250 BC. The HTTP fixture serializes
@@ -86,6 +90,10 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(object{"requestId": h.purchaseKey, "kind": "transfer", "status": "confirmed", "operationId": "3", "quote": quote})
 	}
 	refund := func() {
+		if h.scenario == "invoice rate changed" {
+			send(object{"requestId": h.refundKey, "kind": "refund", "status": "confirmed", "operationId": "4", "originalOperationId": "3", "amountMinor": "24876", "rate": "1", "feeMinor": "249", "totalMinor": "25125"})
+			return
+		}
 		send(object{"requestId": h.refundKey, "kind": "refund", "status": "confirmed", "operationId": "4", "originalOperationId": "3", "amountMinor": "24876", "rate": "0.5", "feeMinor": "124", "totalMinor": "25000"})
 	}
 	switch {
@@ -102,11 +110,15 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
 			h.t.Error(err)
 		}
+		if h.cardHeader != "" {
+			h.t.Error("another message instead of a card edit")
+		}
+		h.cardHeader, _, _ = strings.Cut(msg.Text, "\n\n")
 		for _, row := range msg.Markup.Buttons {
 			for _, button := range row {
 				if strings.Contains(button.Text, "250 BC") {
 					h.buttons = append(h.buttons, button.Data)
-				} else if button.Text == "Отмена" {
+				} else if button.Text == "Отменить заказ" {
 					h.cancel = button.Data
 				}
 			}
@@ -115,11 +127,38 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(path, "/answerCallbackQuery"):
 		send(object{"ok": true, "result": true})
 	case strings.HasSuffix(path, "/editMessageText"):
+		var edit struct {
+			ID       int64 `json:"message_id"`
+			Text     string
+			Entities []telegram.Entity
+			Markup   struct {
+				Buttons [][]struct {
+					Text, URL string
+					Data      string `json:"callback_data"`
+				} `json:"inline_keyboard"`
+			} `json:"reply_markup"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&edit); err != nil {
+			h.t.Error(err)
+			return
+		}
+		header, status, _ := strings.Cut(edit.Text, "\n\n")
+		if edit.ID != 25 || header != h.cardHeader || len(edit.Entities) != 1 || edit.Entities[0].Type != "code" {
+			h.t.Error("lost card or order number", edit)
+		}
+		h.statuses = append(h.statuses, status)
+		if rows := edit.Markup.Buttons; len(rows) > 0 && h.invoice != nil {
+			if len(rows) != 1 || len(rows[0]) != 1 || rows[0][0].URL != "https://t.me/botxchange_bot?startapp=pay_51" ||
+				rows[0][0].Data != "" || rows[0][0].Text != "Оплатить 250 BC" {
+				h.t.Errorf("invoice keyboard = %+v", rows)
+			}
+			h.events = append(h.events, "button")
+		}
 		send(object{"ok": true, "result": object{"message_id": 25}})
 	case path == "/api/bot/v1/wallet":
 		send(object{"botId": "87", "username": "yanineko", "availableMinor": "0", "lockedMinor": "0"})
 	case path == "/api/bot/v1/rates":
-		send(object{"transfer": "0.5"})
+		send(object{"transfer": "0.5", "payment": "0.5"})
 	case path == "/api/bot/v1/transfers":
 		var cmd object
 		if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
@@ -143,6 +182,15 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.purchaseKey = key
 		h.events = append(h.events, "buy")
+		if strings.HasPrefix(h.scenario, "invoice") {
+			code := "permission_denied"
+			if h.scenario == "invoice refund" {
+				code = "permission_budget"
+			}
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			send(object{"kind": "transfer", "requestId": key, "status": "rejected", "code": code})
+			return
+		}
 		if h.scenario == "spent elsewhere" {
 			h.spend()
 		}
@@ -158,6 +206,47 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusUnprocessableEntity)
 		}
 		purchase()
+	case path == "/api/bot/v1/payment-requests":
+		var cmd object
+		if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil {
+			h.t.Error(err)
+		}
+		orderID := strings.TrimPrefix(h.purchaseKey, "order_yn_")
+		payer, _ := cmd["payer"].(object)
+		if payer["kind"] != "user" || payer["telegramId"] != "300" || cmd["requestId"] != "yn_invoice_"+orderID ||
+			cmd["amountMinor"] != "24876" || cmd["purpose"] != "Рисунок №"+orderID || cmd["expiresAt"] == nil {
+			h.t.Errorf("wrong invoice terms: %v", cmd)
+		}
+		if h.invoice == nil {
+			h.events = append(h.events, "invoice")
+			h.invoice = object{"id": "51", "providerBotId": "87", "payer": object{"kind": "user", "id": "2"},
+				"amountMinor": "24876", "purpose": cmd["purpose"], "expiresAt": cmd["expiresAt"], "status": "open"}
+			if h.scenario == "invoice" {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+		} else if cmd["expiresAt"] != h.invoice["expiresAt"] {
+			h.t.Error("invoice expiry changed on retry")
+		}
+		send(object{"kind": "payment_create", "requestId": cmd["requestId"], "status": "confirmed", "payment": h.invoice})
+	case path == "/api/bot/v1/payment-requests/51":
+		h.invoiceReads++
+		if h.scenario == "invoice expired" {
+			h.invoice["status"] = "expired"
+		} else if h.invoiceReads == 2 {
+			if h.scenario == "invoice rate changed" {
+				h.available -= 25125
+			} else if !h.spend() {
+				h.t.Error("money already spent before invoice confirmation")
+			}
+			h.events = append(h.events, "paid")
+			h.invoice["status"], h.invoice["operationId"] = "paid", "3"
+			h.invoice["rate"], h.invoice["feeMinor"], h.invoice["totalMinor"] = "0.5", "124", "25000"
+			if h.scenario == "invoice rate changed" {
+				h.invoice["rate"], h.invoice["feeMinor"], h.invoice["totalMinor"] = "1", "249", "25125"
+			}
+		}
+		send(h.invoice)
 	case path == "/api/bot/v1/operations/3":
 		send(object{"operationId": "3", "kind": "transfer", "amountMinor": "24876", "feeMinor": "124", "transfer": quote})
 	case path == "/api/bot/v1/requests/"+h.purchaseKey:
@@ -204,17 +293,17 @@ func (h *imageHTTP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.t.Error("wrong specification")
 		}
 		data := h.picture
-		if h.scenario == "invalid image" || h.scenario == "unknown refund" {
+		if h.scenario == "invalid image" || h.scenario == "unknown refund" || h.scenario == "invoice refund" {
 			data = []byte("\x89PNG\r\n\x1a\n")
 		}
 		send(object{"data": []object{{"b64_json": base64.StdEncoding.EncodeToString(data)}}})
-	case strings.HasSuffix(path, "/sendDocument"):
+	case strings.HasSuffix(path, "/sendPhoto"):
 		h.events = append(h.events, "send")
 		var saved []byte
 		if err := h.db.QueryRow("SELECT jpeg FROM image_orders WHERE state='sending'").Scan(&saved); err != nil || !bytes.Equal(saved, h.picture) {
 			h.t.Error("file not persisted before send", err)
 		}
-		f, _, err := r.FormFile("document")
+		f, _, err := r.FormFile("photo")
 		if err != nil {
 			h.t.Error(err)
 			return
@@ -259,6 +348,10 @@ func TestImageOrderEndToEnd(t *testing.T) {
 	}{
 		{"landscape", domain.Sent, []string{"buy", "generate", "send"}},
 		{"portrait", domain.Sent, []string{"buy", "generate", "send"}},
+		{"invoice", domain.Sent, []string{"buy", "invoice", "button", "paid", "generate", "send"}},
+		{"invoice expired", domain.Declined, []string{"buy", "invoice", "button"}},
+		{"invoice refund", domain.Refunded, []string{"buy", "invoice", "button", "paid", "generate", "refund"}},
+		{"invoice rate changed", domain.Refunded, []string{"buy", "invoice", "button", "paid", "refund"}},
 		{"declined", domain.Declined, []string{"buy"}},
 		{"spent elsewhere", domain.Declined, []string{"buy"}},
 		{"canceled", domain.Canceled, nil},
@@ -294,6 +387,8 @@ func TestImageOrderEndToEnd(t *testing.T) {
 			api := &imageHTTP{t: t, db: db, scenario: tc.name, picture: picture.Bytes(), available: domain.ImagePrice}
 			if tc.name == "declined" {
 				api.available--
+			} else if tc.name == "invoice rate changed" {
+				api.available = 25125
 			}
 			server := httptest.NewServer(api)
 			defer server.Close()
@@ -408,6 +503,13 @@ func TestImageOrderEndToEnd(t *testing.T) {
 				if o.NextAt.After(now) {
 					now = o.NextAt
 				}
+				if o.AwaitingPayment() && jobs.WorkerID == "first" {
+					jobs.WorkerID = "restart"
+					now = o.StartBy.Add(time.Minute)
+					if tc.name == "invoice expired" {
+						now = o.Invoice.ExpiresAt
+					}
+				}
 				step()
 			}
 			o, err := store.ImageByID(ctx, integrationBotID, id)
@@ -425,6 +527,15 @@ func TestImageOrderEndToEnd(t *testing.T) {
 			defer api.mu.Unlock()
 			if !slices.Equal(api.events, tc.events) {
 				t.Fatalf("events %v want %v", api.events, tc.events)
+			}
+			if tc.name == "landscape" && !slices.Equal(api.statuses, []string{"Проверяю оплату.", "Рисую.", "Готово."}) {
+				t.Fatalf("unexpected edits: %v", api.statuses)
+			}
+			if api.invoice != nil {
+				var rejected int
+				if err := db.QueryRow("SELECT count(*) FROM image_order_operations WHERE purpose='purchase' AND attempt=1 AND status='rejected' AND rejection IN ('permission_denied','permission_budget')").Scan(&rejected); err != nil || rejected != 1 || o.Purchase.Attempt != 2 {
+					t.Fatal("first refusal or invoice was lost", err)
+				}
 			}
 		})
 	}

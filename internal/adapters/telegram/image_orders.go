@@ -24,6 +24,7 @@ type editMessageRequest struct {
 	ChatID      int64                `json:"chat_id"`
 	MessageID   int64                `json:"message_id"`
 	Text        string               `json:"text"`
+	Entities    []Entity             `json:"entities,omitempty"`
 	ReplyMarkup inlineKeyboardMarkup `json:"reply_markup"`
 }
 
@@ -126,7 +127,7 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 		}
 		if message.Caption != "" || hasMedia(message) {
 			stage.Outcome(ctx, "rejected", "reason", "attachment")
-			return true, c.sendImageReply(ctx, message, "В команде /draw нельзя прикреплять файлы. Отправьте описание без вложений.")
+			return true, c.sendImageReply(ctx, message, "К /draw нельзя прикреплять файлы. Отправь описание текстом.")
 		}
 		if strings.TrimSpace(args) == "" {
 			stage.Outcome(ctx, "rejected", "reason", "missing_prompt")
@@ -145,7 +146,7 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 		if err != nil {
 			if errors.Is(err, app.ErrActiveOrder) {
 				stage.Outcome(ctx, "rejected", "reason", "active_order")
-				return true, c.sendImageReply(ctx, message, "У вас уже есть незавершённый заказ. Проверьте его командой /draw_status НОМЕР.")
+				return true, c.sendImageReply(ctx, message, "У тебя уже есть заказ. Проверь его через /draw_status.")
 			}
 			stage.Fail(ctx, "offer_failed")
 			return true, err
@@ -154,9 +155,9 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 		return true, nil
 	case "draw_status":
 		stage.Outcome(ctx, "status_requested")
-		orderID := strings.TrimSpace(args)
+		orderID := strings.TrimSpace(strings.TrimPrefix(args, "№"))
 		if orderID == "" || strings.ContainsAny(orderID, " \t\r\n") {
-			return true, c.sendImageReply(ctx, message, "Укажите номер заказа: /draw_status НОМЕР")
+			return true, c.sendImageReply(ctx, message, "Нажми на номер заказа в карточке и вставь его через пробел после /draw_status.")
 		}
 		order, err := orders.Status(ctx, orderID, message.From.ID, imageChatKey(message))
 		if errors.Is(err, app.ErrOrderNotFound) || errors.Is(err, app.ErrForeignOrder) {
@@ -166,9 +167,18 @@ func (c *Client) ProcessImage(ctx context.Context, update Update, username strin
 			return true, err
 		}
 		if order.State == domain.DeliveryUnknown {
-			return true, c.sendImageReply(ctx, message, "Telegram не подтвердил доставку. Если файл не пришёл, нажмите «Отправить ещё раз» в карточке заказа.")
+			return true, c.sendImageReply(ctx, message, "Если фото не пришло, нажми «Отправить ещё раз» в карточке заказа.")
 		}
-		return true, c.sendImageReply(ctx, message, statusText(order, message.Chat.Type == "private"))
+		private := message.Chat.Type == "private"
+		text := statusText(order, private)
+		if private && order.AwaitingPayment() {
+			button := invoiceKeyboard(order.Invoice.ID)
+			_, err := c.sendMessage(ctx, domain.Outgoing{
+				Key: imageChatKey(message), ReplyToMessageID: message.ID, Text: text,
+			}, &button)
+			return true, err
+		}
+		return true, c.sendImageReply(ctx, message, text)
 	default:
 		return false, nil
 	}
@@ -265,16 +275,16 @@ func (c *Client) processImageCallback(ctx context.Context, update Update, orders
 			_ = c.answerCallback(ctx, query.ID, "Это чужой заказ.", true)
 		case errors.Is(err, app.ErrOrderChanged) && order.ID != "" && order.State != domain.Offered:
 			stage.Outcome(ctx, "ignored", "reason", "already_processed", "state", order.State)
-			_ = c.answerCallback(ctx, query.ID, statusText(order, message.Chat.Type == "private"))
+			_ = c.answerCallback(ctx, query.ID, "")
 		case errors.Is(err, app.ErrOrderNotFound), errors.Is(err, app.ErrOrderChanged), errors.Is(err, app.ErrInvalidOrder):
 			stage.Outcome(ctx, "rejected", "reason", "stale_card", "state", order.State)
 			_ = c.answerCallback(ctx, query.ID, "Кнопка устарела.", true)
 		case errors.Is(err, app.ErrActiveOrder):
 			stage.Outcome(ctx, "rejected", "reason", "active_order")
-			_ = c.answerCallback(ctx, query.ID, "У вас уже есть незавершённый заказ.", true)
+			_ = c.answerCallback(ctx, query.ID, "У тебя уже есть незавершённый заказ.", true)
 		case errors.Is(err, app.ErrOfferPending):
 			stage.Outcome(ctx, "rejected", "reason", "card_pending")
-			_ = c.answerCallback(ctx, query.ID, "Кнопки пока недоступны. Попробуйте ещё раз через пару секунд.")
+			_ = c.answerCallback(ctx, query.ID, "Нажми ещё раз через пару секунд.")
 		default:
 			stage.Fail(ctx, "order_action_failed")
 			return err
@@ -282,15 +292,7 @@ func (c *Client) processImageCallback(ctx context.Context, update Update, orders
 		return nil
 	}
 	stage.Complete(ctx, "state", order.State, "topic", message.IsTopicMessage, "has_thread", message.ThreadID > 0)
-	if callback.action == 'l' || callback.action == 'p' {
-		_ = c.answerCallback(ctx, query.ID, "Проверяю оплату.")
-		return nil
-	}
-	if callback.action == 'x' {
-		_ = c.answerCallback(ctx, query.ID, "Заказ отменён.")
-		return nil
-	}
-	_ = c.answerCallback(ctx, query.ID, "Повторно отправляю файл.")
+	_ = c.answerCallback(ctx, query.ID, "")
 	return nil
 }
 
@@ -344,11 +346,18 @@ func validCallbackAction(action byte) bool {
 	return action == 'l' || action == 'p' || action == 'x' || action == 'r'
 }
 
+// The prefix uses one UTF-16 code unit per rune and order IDs are ASCII.
+func imageCard(id, status string) (string, []Entity) {
+	const prefix = "Заказ №"
+	number := Entity{Type: "code", Offset: utf8.RuneCountInString(prefix), Length: len(id)}
+	return prefix + id + "\n\n" + status, []Entity{number}
+}
+
 func (c *Client) ShowOffer(ctx context.Context, order domain.ImageOrder) (int64, error) {
 	if c == nil || order.Key.ChatID == 0 || order.SourceID <= 0 || order.Version <= 0 {
 		return 0, ErrInvalidTelegramRequest
 	}
-	text := "Не удалось определить цену генерации. Попробуйте позже."
+	text := "Не удалось определить цену. Попробуй позже."
 	var keyboard *inlineKeyboardMarkup
 	if order.State != domain.Declined {
 		text = imageOfferText(order)
@@ -366,14 +375,16 @@ func (c *Client) ShowOffer(ctx context.Context, order domain.ImageOrder) (int64,
 		}
 		price := domain.ImagePrice.String() + " BC"
 		keyboard = &inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{
-			{{Text: "Горизонтальная · " + price, CallbackData: landscape}},
-			{{Text: "Вертикальная · " + price, CallbackData: portrait}},
-			{{Text: "Отмена", CallbackData: cancel}},
+			{{Text: "Горизонтальная за " + price, CallbackData: landscape}},
+			{{Text: "Вертикальная за " + price, CallbackData: portrait}},
+			{{Text: "Отменить заказ", CallbackData: cancel}},
 		}}
 	}
+	text, entities := imageCard(order.ID, text)
 	request := sendMessageRequest{
 		ChatID:          order.Key.ChatID,
 		Text:            text,
+		Entities:        entities,
 		ReplyParameters: replyParameters{MessageID: order.SourceID, AllowSendingWithoutReply: true},
 		ReplyMarkup:     keyboard,
 	}
@@ -400,77 +411,96 @@ func (c *Client) ShowOffer(ctx context.Context, order domain.ImageOrder) (int64,
 }
 
 func imageOfferText(order domain.ImageOrder) string {
-	text := fmt.Sprintf("При выборе формата спишу %s BC. Из них %s BC — комиссия.", domain.ImagePrice, order.Quote.Fee)
+	text := fmt.Sprintf("%s BC, включая комиссию %s BC.", domain.ImagePrice, order.Quote.Fee)
 	if order.Key.ChatID < 0 {
-		text += " Картинку отправлю в эту группу."
+		text += "\nКартинку увидят все в группе."
 	}
-	return text + "\n\nПри ошибке верну всю сумму. BOTX всё равно учтёт покупку в лимите.\n\nЗаказ №" + order.ID
+	return text + "\n\nПри выборе формата BOTX спишет деньги или попросит подтвердить оплату. При ошибке верну всю сумму."
+}
+
+func invoiceKeyboard(id int64) inlineKeyboardMarkup {
+	return inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{{{
+		Text: "Оплатить " + domain.ImagePrice.String() + " BC",
+		URL:  "https://t.me/botxchange_bot?startapp=pay_" + strconv.FormatInt(id, 10),
+	}}}}
 }
 
 func statusText(order domain.ImageOrder, privateRequest bool) string {
 	group := order.Key.ChatID < 0 && !privateRequest
+	total := (order.Quote.Amount + order.Quote.Fee).String()
 	switch order.State {
 	case domain.Draft, domain.Offering:
-		return "Готовлю карточку заказа."
+		return "Готовлю заказ."
 	case domain.Offered:
-		if group {
-			return "Выберите формат картинки. Её увидят все участники чата."
-		}
-		return imageOfferText(order)
+		return "Выбери формат в карточке заказа."
 	case domain.Queued, domain.Charging, domain.ChargeUnknown:
-		if group {
-			return "Проверяю заказ №" + order.ID + "."
+		if order.AwaitingPayment() {
+			return fmt.Sprintf("Подтверди оплату в BOTX. Комиссия %s BC уже в цене.", order.Quote.Fee)
 		}
-		return "Проверяю оплату.\n\nСтатус заказа — /draw_status " + order.ID
+		return "Проверяю оплату."
 	case domain.Paid, domain.Generating:
-		return "Рисую картинку по заказу №" + order.ID + "."
+		return "Рисую."
 	case domain.Ready, domain.Sending:
-		return "Отправляю картинку по заказу №" + order.ID + "."
+		return "Отправляю фото."
 	case domain.DeliveryUnknown:
-		return "Заказ №" + order.ID + "\n\nФайл мог уже прийти. Отправить ещё раз бесплатно?"
+		return "Telegram не подтвердил доставку. Если фото не пришло, могу отправить ещё раз бесплатно."
 	case domain.RefundDue, domain.Refunding, domain.RefundUnknown:
 		if group {
-			return "Обрабатываю заказ №" + order.ID + "."
+			return "Обрабатываю заказ."
 		}
 		switch order.Failure {
 		case "insufficient_funds":
-			return "Возврат по заказу №" + order.ID + " в обработке. У бота пока не хватает BC. Повторю автоматически."
+			return "У бота пока не хватает BC для возврата. Повторю автоматически."
 		case "insufficient_reserve":
-			return "Возврат по заказу №" + order.ID + " в обработке. В резерве BOTX пока не хватает BC. Повторю автоматически."
+			return "В резерве BOTX пока не хватает BC для возврата. Повторю автоматически."
 		case "generation_timeout":
-			return "Заказ №" + order.ID + "\n\nНе успел нарисовать за 2 минуты. Возвращаю " + domain.ImagePrice.String() + " BC."
-		case "generation_failed", "file_unavailable", "delivery_timeout", "delivery_failed":
-			return "Заказ №" + order.ID + "\n\nНе удалось отправить картинку. Возвращаю " + domain.ImagePrice.String() + " BC."
+			return "Не успел нарисовать за 2 минуты. Возвращаю " + total + " BC."
+		case "generation_failed":
+			return "Не получилось нарисовать. Возвращаю " + total + " BC."
+		case "quote_changed":
+			return "Комиссия изменилась. Возвращаю " + total + " BC."
+		case "file_unavailable", "delivery_timeout", "delivery_failed":
+			return "Не удалось отправить фото. Возвращаю " + total + " BC."
 		}
-		return "Возврат " + domain.ImagePrice.String() + " BC по заказу №" + order.ID + " в обработке."
+		return "Возвращаю " + total + " BC."
 	case domain.Refunded:
 		if group {
-			return "Заказ №" + order.ID + " завершён."
+			return "Не удалось выполнить заказ. Подробности в личке по /draw_status."
 		}
-		return domain.ImagePrice.String() + " BC по заказу №" + order.ID + " вернулись в кошелёк BOTX."
+		text := total + " BC вернулись в кошелёк BOTX."
+		if order.Invoice.ID == 0 {
+			text += " Лимит автосписаний не восстановился."
+		}
+		return text
 	case domain.Sent:
-		return "Картинка по заказу №" + order.ID + " отправлена."
+		return "Готово."
 	case domain.Canceled:
-		return "Заказ №" + order.ID + " отменён."
+		return "Заказ отменён."
 	case domain.Declined:
+		if order.Failure == "invoice_expired" || order.Failure == "invalid_expiry" {
+			return "Срок оплаты истёк. Повтори /draw."
+		}
+		if order.Failure == "invoice_canceled" {
+			return "Оплата отменена."
+		}
 		if group {
-			return "Не удалось выполнить заказ №" + order.ID + "."
+			return "Не удалось оформить заказ. Деньги не списаны.\n\nПодробности в личке по /draw_status с номером заказа."
 		}
 		switch order.Failure {
-		case "permission_denied":
-			return "В BOTX откройте «Баланс» → «Разрешения ботам» → «Выдать разрешение». Выберите @yanineko_cat_bot и разрешите автоматические списания. Затем повторите /draw."
-		case "permission_limit", "permission_budget":
-			return "Лимита списаний не хватает. Проверьте разрешение в BOTX."
+		case "permission_denied", "permission_limit", "permission_budget":
+			return "BOTX отклонил автосписание. Повтори /draw, чтобы получить счёт."
+		case "user_not_registered":
+			return "Сначала открой @botxchange_bot, затем повтори /draw."
 		case "insufficient_funds":
 			return "Для заказа нужно " + domain.ImagePrice.String() + " BC."
 		case "quote_changed":
-			return "Комиссия изменилась. Деньги не списаны. Отправьте /draw ещё раз."
+			return "Комиссия изменилась. Деньги не списаны. Повтори /draw."
 		}
-		return "Покупка по заказу №" + order.ID + " не прошла. Деньги не списаны."
+		return "Оплата не прошла. Деньги не списаны."
 	case domain.Expired:
-		return "Срок заказа №" + order.ID + " истёк."
+		return "Время вышло. Повтори /draw."
 	default:
-		return "Проверяю статус заказа №" + order.ID + "."
+		return "Проверяю заказ."
 	}
 }
 
@@ -479,6 +509,9 @@ func (c *Client) UpdateOrder(ctx context.Context, order domain.ImageOrder) error
 		return ErrInvalidTelegramRequest
 	}
 	markup := inlineKeyboardMarkup{InlineKeyboard: [][]inlineKeyboardButton{}}
+	if order.AwaitingPayment() {
+		markup = invoiceKeyboard(order.Invoice.ID)
+	}
 	if order.State == domain.DeliveryUnknown {
 		retry, err := imageCallbackData(order, 'r')
 		if err != nil {
@@ -486,8 +519,10 @@ func (c *Client) UpdateOrder(ctx context.Context, order domain.ImageOrder) error
 		}
 		markup.InlineKeyboard = [][]inlineKeyboardButton{{{Text: "Отправить ещё раз", CallbackData: retry}}}
 	}
+	text, entities := imageCard(order.ID, statusText(order, order.Key.ChatID > 0))
 	request := editMessageRequest{
-		ChatID: order.Key.ChatID, MessageID: order.CardID, Text: statusText(order, order.Key.ChatID > 0), ReplyMarkup: markup,
+		ChatID: order.Key.ChatID, MessageID: order.CardID, Text: text,
+		Entities: entities, ReplyMarkup: markup,
 	}
 	return c.call(ctx, "editMessageText", request, &sentMessage{})
 }
@@ -501,11 +536,8 @@ func (c *Client) SendImage(ctx context.Context, order domain.ImageOrder) (int64,
 	var body bytes.Buffer
 	writer := multipart.NewWriter(&body)
 	fields := map[string]string{
-		"chat_id": strconv.FormatInt(order.Key.ChatID, 10),
-		"caption": "Заказ №" + order.ID,
-		"reply_parameters": mustJSON(replyParameters{
-			MessageID: order.SourceID, AllowSendingWithoutReply: true,
-		}),
+		"chat_id":          strconv.FormatInt(order.Key.ChatID, 10),
+		"reply_parameters": mustJSON(replyParameters{MessageID: order.SourceID}),
 	}
 	if order.Key.ThreadID > 0 {
 		fields["message_thread_id"] = strconv.FormatInt(order.Key.ThreadID, 10)
@@ -515,7 +547,7 @@ func (c *Client) SendImage(ctx context.Context, order domain.ImageOrder) (int64,
 			return 0, ErrInvalidTelegramRequest
 		}
 	}
-	part, err := writer.CreateFormFile("document", "image.jpg")
+	part, err := writer.CreateFormFile("photo", "image.jpg")
 	if err != nil {
 		return 0, ErrInvalidTelegramRequest
 	}
@@ -526,7 +558,7 @@ func (c *Client) SendImage(ctx context.Context, order domain.ImageOrder) (int64,
 		return 0, ErrInvalidTelegramRequest
 	}
 	var result sentMessage
-	if err := c.callWithReader(ctx, "sendDocument", &body, writer.FormDataContentType(), &result, app.TelegramImageTimeout); err != nil {
+	if err := c.callWithReader(ctx, "sendPhoto", &body, writer.FormDataContentType(), &result, app.TelegramImageTimeout); err != nil {
 		var status apiStatusError
 		if errors.As(err, &status) && status.statusCode == http.StatusTooManyRequests {
 			return 0, errors.Join(app.ErrImageDeliveryTemporary, status)

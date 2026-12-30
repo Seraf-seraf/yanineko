@@ -11,6 +11,7 @@ const (
 	ImageShortPixels             = 720
 	MaxJPEGBytes                 = 2 << 20
 	ChoiceWindow                 = 10 * time.Minute
+	InvoiceWindow                = 10 * time.Minute
 	StartWindow                  = 2 * time.Minute
 	GenerationWindow             = 120 * time.Second
 	DeliveryWindow               = 10 * time.Minute
@@ -75,6 +76,12 @@ type ImageOperation struct {
 	Rejection   string
 }
 
+// A one-time invoice is bound to the BOTX user resolved from the author's Telegram ID.
+type ImageInvoice struct {
+	ID, PayerID int64
+	ExpiresAt   time.Time
+}
+
 type ImageOrder struct {
 	ID                 string
 	BotID, AuthorID    int64 // Telegram identities
@@ -91,6 +98,7 @@ type ImageOrder struct {
 	ProviderID       int64 // BOTX bot receiving the transfer
 	Quote            ImageQuote
 	Purchase, Refund ImageOperation
+	Invoice          ImageInvoice
 
 	CreatedAt                      time.Time
 	ChooseBy, StartBy              time.Time
@@ -100,6 +108,10 @@ type ImageOrder struct {
 	PreparedBy                     string
 	Retries                        int
 	Failure                        string
+}
+
+func (o ImageOrder) AwaitingPayment() bool {
+	return o.State == Charging && o.Invoice.ID > 0
 }
 
 func (o ImageOrder) Matches(a ImageAction) bool {
@@ -118,7 +130,8 @@ func (o ImageOrder) CanMove(to ImageState, now time.Time) bool {
 	case Queued:
 		return to == Expired && !now.Before(o.StartBy) || to == Charging && now.Before(o.StartBy)
 	case Charging, ChargeUnknown:
-		return to == Paid || to == Declined || to == ChargeUnknown
+		return to == Paid || to == Declined || to == ChargeUnknown ||
+			to == Charging && o.Purchase.Rejection != ""
 	case Paid:
 		return to == RefundDue || to == Refunded || to == Generating && now.Before(o.StartBy)
 	case Generating:

@@ -57,7 +57,12 @@ func (s *imageScenario) step(state domain.ImageState) {
 		s.t.Fatalf("want %s, got %s, ok %v err %v", state, s.o.State, ok, err)
 	}
 }
-func (s *imageScenario) Rate(context.Context) (string, error) { return "0.5", nil }
+func (s *imageScenario) Rate(context.Context) (string, error)        { return "0.5", nil }
+func (s *imageScenario) InvoiceRate(context.Context) (string, error) { return "0.5", nil }
+func (s *imageScenario) Invoice(context.Context, domain.ImageOrder) PaymentResult {
+	s.t.Fatal("unexpected invoice")
+	return PaymentResult{}
+}
 func (s *imageScenario) Purchase(_ context.Context, o domain.ImageOrder, m CommandMode) PaymentResult {
 	if o.Purchase.RequestID != "order_yn_"+o.ID || o.Quote.Amount != 24876 || o.AuthorID != 8 || s.o.Purchase.RequestID != o.Purchase.RequestID {
 		s.t.Fatal("purchase not fixed")
@@ -108,7 +113,7 @@ func TestImageJobs(t *testing.T) {
 			t.Fatal(s.calls)
 		}
 	})
-	for _, code := range []string{"insufficient_funds", "quote_changed", "permission_denied"} {
+	for _, code := range []string{"insufficient_funds", "quote_changed"} {
 		t.Run(code, func(t *testing.T) {
 			s := scenario(t)
 			s.charge = PaymentResult{Status: PaymentRejected, Code: code}

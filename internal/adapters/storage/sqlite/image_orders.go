@@ -17,7 +17,7 @@ const imageOrderColumns = `id,bot_id,author_id,update_id,source_id,chat_id,threa
  purchase_request_id,purchase_operation_id,purchase_attempt,purchase_rejection,
  refund_request_id,refund_operation_id,refund_attempt,refund_rejection,
  created_at,choose_by,start_by,generate_by,deliver_by,retry_by,next_at,lease_until,
- owner,version,retries,failure,prepared_by`
+ owner,version,retries,failure,prepared_by,invoice_expires_at,invoice_id,invoice_payer_id`
 
 type imageScanner interface{ Scan(...any) error }
 
@@ -105,7 +105,7 @@ func (s *Store) NextImage(ctx context.Context, botID int64, now time.Time) (doma
  FROM image_orders
  WHERE bot_id=? AND state NOT IN ('refunded','sent','declined','canceled','expired')
    AND (next_at<=? OR (state<>'offering' AND lease_until>0 AND lease_until<=?))
- ORDER BY CASE state
+ ORDER BY (state='charging' AND invoice_id>0), CASE state
    WHEN 'charge_unknown' THEN 0 WHEN 'charging' THEN 1
    WHEN 'refund_unknown' THEN 2 WHEN 'refunding' THEN 3 WHEN 'refund_due' THEN 4
    WHEN 'delivery_unknown' THEN 5 WHEN 'sending' THEN 6
@@ -156,7 +156,7 @@ func (s *Store) SaveImage(ctx context.Context, previous, next domain.ImageOrder,
  purchase_request_id=?,purchase_operation_id=?,purchase_attempt=?,purchase_rejection=?,
  refund_request_id=?,refund_operation_id=?,refund_attempt=?,refund_rejection=?,
  created_at=?,choose_by=?,start_by=?,generate_by=?,deliver_by=?,retry_by=?,next_at=?,lease_until=?,
- owner=?,version=?,retries=?,failure=?,prepared_by=?
+ owner=?,version=?,retries=?,failure=?,prepared_by=?,invoice_expires_at=?,invoice_id=?,invoice_payer_id=?
  WHERE bot_id=? AND id=? AND version=? AND state=? AND owner=?`,
 		next.CardID, next.DeliveryID, string(next.State), next.Prompt, string(next.Orientation), next.Quote.Rate,
 		int64(next.Quote.Amount), int64(next.Quote.Fee), next.ProviderID,
@@ -165,6 +165,7 @@ func (s *Store) SaveImage(ctx context.Context, previous, next domain.ImageOrder,
 		imageMicros(next.CreatedAt), imageMicros(next.ChooseBy), imageMicros(next.StartBy), imageMicros(next.GenerateBy),
 		imageMicros(next.DeliverBy), imageMicros(next.RetryBy), imageMicros(next.NextAt), imageMicros(next.LeaseUntil),
 		next.Owner, next.Version, next.Retries, next.Failure, next.PreparedBy,
+		imageMicros(next.Invoice.ExpiresAt), next.Invoice.ID, next.Invoice.PayerID,
 		previous.BotID, previous.ID, previous.Version, string(previous.State), previous.Owner)
 	if err != nil {
 		return mapImageUpdateError(ctx, tx, next, err)
@@ -226,7 +227,7 @@ func scanImageOrder(row imageScanner, includeJPEG bool) (domain.ImageOrder, erro
 	var cardID, deliveryID, quoteAmount, quoteFee, providerID int64
 	var purchaseOperation, purchaseAttempt, refundOperation, refundAttempt int64
 	var created, choose, start, generate, deliver, retry, next, lease int64
-	var version, retries int64
+	var version, retries, invoiceExpires int64
 	values := []any{
 		&order.ID, &botID, &authorID, &updateID, &sourceID, &chatID, &threadID, &cardID, &deliveryID,
 		&state, &order.Prompt, &orientation, &order.Quote.Rate, &quoteAmount, &quoteFee, &providerID,
@@ -234,6 +235,7 @@ func scanImageOrder(row imageScanner, includeJPEG bool) (domain.ImageOrder, erro
 		&order.Refund.RequestID, &refundOperation, &refundAttempt, &order.Refund.Rejection,
 		&created, &choose, &start, &generate, &deliver, &retry, &next, &lease,
 		&order.Owner, &version, &retries, &order.Failure, &order.PreparedBy,
+		&invoiceExpires, &order.Invoice.ID, &order.Invoice.PayerID,
 	}
 	var jpeg, digest []byte
 	if includeJPEG {
@@ -253,6 +255,7 @@ func scanImageOrder(row imageScanner, includeJPEG bool) (domain.ImageOrder, erro
 	order.StartBy, order.GenerateBy, order.DeliverBy, order.RetryBy = imageTime(start), imageTime(generate), imageTime(deliver), imageTime(retry)
 	order.NextAt, order.LeaseUntil = imageTime(next), imageTime(lease)
 	order.Version, order.Retries = version, int(retries)
+	order.Invoice.ExpiresAt = imageTime(invoiceExpires)
 	if includeJPEG && len(jpeg) > 0 && len(jpeg) <= domain.MaxJPEGBytes && equalDigest(jpeg, digest) {
 		order.JPEG = jpeg
 	}
@@ -274,7 +277,8 @@ func saveImageOperations(ctx context.Context, tx *transaction, order domain.Imag
 		if attempt <= 0 && operation.value.OperationID > 0 {
 			attempt = 1
 		}
-		if attempt <= 0 || operation.purpose == "purchase" && attempt != 1 {
+		if attempt <= 0 || operation.purpose == "purchase" && attempt != 1 &&
+			(attempt != 2 || order.Invoice.ExpiresAt.IsZero()) {
 			return app.ErrOrderChanged
 		}
 		originalOperationID := int64(0)
@@ -324,6 +328,7 @@ func saveImageOperations(ctx context.Context, tx *transaction, order domain.Imag
  ON CONFLICT(order_id,purpose,attempt) DO UPDATE SET
  request_id=COALESCE(excluded.request_id,image_order_operations.request_id),
  operation_id=excluded.operation_id,status=excluded.status,
+ rate=excluded.rate,fee_minor=excluded.fee_minor,total_minor=excluded.total_minor,
  rejection=excluded.rejection,updated_at=excluded.updated_at
  WHERE (excluded.request_id IS NULL OR image_order_operations.request_id IS excluded.request_id)
    AND image_order_operations.original_operation_id=excluded.original_operation_id
@@ -364,7 +369,8 @@ func validImageOrder(order domain.ImageOrder) bool {
 	if order.Orientation != "" && order.Orientation != domain.Landscape && order.Orientation != domain.Portrait {
 		return false
 	}
-	if order.Purchase.RequestID != "" && order.Quote.Amount+order.Quote.Fee != domain.ImagePrice {
+	if order.Purchase.RequestID != "" && order.Quote.Amount+order.Quote.Fee != domain.ImagePrice &&
+		(order.Invoice.ID == 0 || order.Purchase.OperationID == 0) {
 		return false
 	}
 	return true
