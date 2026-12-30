@@ -57,7 +57,10 @@ func (s ImageOrders) id() string {
 }
 
 func (s ImageOrders) Offer(ctx context.Context, in domain.Incoming) (domain.ImageOrder, error) {
-	prompt := strings.TrimSpace(in.Text)
+	return s.offer(ctx, in, strings.TrimSpace(in.Text), s.Store.CreateImage)
+}
+
+func (s ImageOrders) offer(ctx context.Context, in domain.Incoming, prompt string, save func(context.Context, domain.ImageOrder) (domain.ImageOrder, error)) (domain.ImageOrder, error) {
 	if s.BotID <= 0 || in.Author == nil || in.Author.ID <= 0 || in.Key.ChatID == 0 || in.MessageID <= 0 || in.UpdateID <= 0 || prompt == "" || len(in.Images) > 0 || in.MediaUnavailable {
 		return domain.ImageOrder{}, ErrInvalidOrder
 	}
@@ -72,7 +75,7 @@ func (s ImageOrders) Offer(ctx context.Context, in domain.Incoming) (domain.Imag
 	)
 	for range maxNumberAttempts {
 		order.PublicNumber = rand.Text()[:numberChars]
-		created, err := s.Store.CreateImage(ctx, order)
+		created, err := save(ctx, order)
 		if !errors.Is(err, ErrOrderNumberTaken) {
 			return created, err
 		}

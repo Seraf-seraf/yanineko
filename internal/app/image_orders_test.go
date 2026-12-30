@@ -51,7 +51,7 @@ func TestImageOrdersAuthor(t *testing.T) {
 	orders := ImageOrders{Store: m, BotID: 10}
 	in := domain.Incoming{Key: domain.ConversationKey{ChatID: -11, ThreadID: 1}, UpdateID: 3, MessageID: 2, Author: &domain.Author{ID: 1}, Text: "cat"}
 	o, err := orders.Offer(ctx, in)
-	if err != nil || o.State != domain.Draft {
+	if err != nil || o.State != domain.Draft || len(o.PublicNumber) != 6 || o.ChooseBy.Sub(o.CreatedAt) != domain.ChoiceWindow {
 		t.Fatal(err)
 	}
 	m.o = transition(o, domain.Offering, o.CreatedAt)

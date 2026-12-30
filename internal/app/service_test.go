@@ -480,3 +480,29 @@ func TestRoleInstructionsIncludeAliasesAndDescription(t *testing.T) {
 		}
 	}
 }
+
+type proposalResponder struct{ call domain.ToolCall }
+
+func (p proposalResponder) Respond(context.Context, domain.AgentRequest, domain.AgentTools) (domain.AgentResult, error) {
+	return domain.AgentResult{Proposal: &p.call}, nil
+}
+
+func TestProposalFinishesWithoutTextDelivery(t *testing.T) {
+	in := sampleIncoming(domain.MessageText, "нарисуй маяк")
+	in.AllowProposals = true
+	in.Author = &domain.Author{ID: 55}
+	store := newTestStore(in)
+	messenger := &testMessenger{}
+	service := Service{Store: store, Responder: proposalResponder{call: domain.ToolCall{Name: "draw", Arguments: "{}"}}, Messenger: messenger}
+	var committed bool
+	service.Tools = []Tool{{Spec: domain.ToolSpec{Name: "draw", Proposal: true}, MaxCalls: 1, Propose: func(context.Context, Claim, domain.ToolCall, []string) error { committed = true; return nil }}}
+	if err := service.Handle(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	if !committed {
+		t.Fatal("lost proposal")
+	}
+	if store.response != "" || len(messenger.sent) != 0 {
+		t.Fatal("also sent a text response")
+	}
+}

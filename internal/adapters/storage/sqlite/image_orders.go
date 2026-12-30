@@ -31,6 +31,54 @@ func (s *Store) CreateImage(ctx context.Context, order domain.ImageOrder) (domai
 		return domain.ImageOrder{}, databaseError(ctx, err, ErrDatabaseOperation)
 	}
 	defer func() { _ = tx.Rollback() }()
+	created, err := createImageTx(ctx, tx, order)
+	if err != nil {
+		return domain.ImageOrder{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return domain.ImageOrder{}, databaseError(ctx, err, ErrDatabaseOperation)
+	}
+	return created, nil
+}
+
+func (s *Store) CommitImageProposal(ctx context.Context, claim app.Claim, order domain.ImageOrder) (domain.ImageOrder, error) {
+	in := claim.Incoming
+	if !validClaim(claim) || !in.AllowProposals || in.Author == nil || in.Author.ID != order.AuthorID || in.Key != order.Key || in.MessageID != order.SourceID || in.UpdateID != order.UpdateID || order.State != domain.Draft || !validImageOrder(order) {
+		return domain.ImageOrder{}, app.ErrInvalidOrder
+	}
+	tx, err := s.begin(ctx)
+	if err != nil {
+		return domain.ImageOrder{}, databaseError(ctx, err, ErrDatabaseOperation)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := touchConversation(ctx, tx, in.Key); err != nil {
+		return domain.ImageOrder{}, err
+	}
+	conversation, err := loadConversation(ctx, tx, in.Key)
+	if err != nil {
+		return domain.ImageOrder{}, err
+	}
+	update, err := loadUpdate(ctx, tx, in.UpdateID)
+	if err != nil {
+		return domain.ImageOrder{}, safeQueryError(ctx, err)
+	}
+	if !claimOwns(conversation, update, claim) {
+		return domain.ImageOrder{}, ErrLeaseLost
+	}
+	created, err := createImageTx(ctx, tx, order)
+	if err != nil {
+		return domain.ImageOrder{}, err
+	}
+	if err = finishTool(ctx, tx, claim, app.ImageToolName, created.ID); err != nil {
+		return domain.ImageOrder{}, err
+	}
+	if err = tx.Commit(ctx); err != nil {
+		return domain.ImageOrder{}, databaseError(ctx, err, ErrDatabaseOperation)
+	}
+	return created, nil
+}
+
+func createImageTx(ctx context.Context, tx *transaction, order domain.ImageOrder) (domain.ImageOrder, error) {
 	result, err := tx.ExecContext(ctx, `INSERT INTO image_orders (
  id,bot_id,author_id,update_id,source_id,chat_id,thread_id,card_id,delivery_id,state,
  prompt,orientation,quote_rate,quote_amount,quote_fee,provider_id,
@@ -80,9 +128,6 @@ func (s *Store) CreateImage(ctx context.Context, order domain.ImageOrder) (domai
 	}
 	if err := saveImageOperations(ctx, tx, order); err != nil {
 		return domain.ImageOrder{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return domain.ImageOrder{}, databaseError(ctx, err, ErrDatabaseOperation)
 	}
 	return order, nil
 }

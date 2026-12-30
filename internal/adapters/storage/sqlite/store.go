@@ -192,7 +192,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		"migrations/001_initial.sql", "migrations/002_model_contexts.sql",
 		"migrations/003_archive_order.sql", "migrations/004_authors.sql",
 		"migrations/005_image_orders.sql", "migrations/006_image_invoices.sql",
-		"migrations/007_image_order_numbers.sql", "migrations/008_role_context.sql",
+		"migrations/007_image_order_numbers.sql", "migrations/008_role_context.sql", "migrations/009_tool_receipts.sql",
 	} {
 		migrationVersion := version + 1
 		var applied int64
@@ -251,8 +251,18 @@ func (s *Store) Begin(ctx context.Context, incoming domain.Incoming, leaseDurati
 	if err := cleanupStale(ctx, tx); err != nil {
 		return app.BeginResult{}, err
 	}
+	delegated, err := hasToolReceipt(ctx, tx, incoming)
+	if err != nil {
+		return app.BeginResult{}, err
+	}
+	if delegated {
+		if err := tx.Commit(ctx); err != nil {
+			return app.BeginResult{}, databaseError(ctx, err, ErrDatabaseOperation)
+		}
+		return app.BeginResult{Status: app.BeginDelegated}, nil
+	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO conversations (chat_id, thread_id)
+        INSERT INTO conversations (chat_id, thread_id)
 		VALUES (?, ?)
 		ON CONFLICT (chat_id, thread_id) DO NOTHING`, incoming.Key.ChatID, incoming.Key.ThreadID); err != nil {
 		return app.BeginResult{}, databaseError(ctx, err, ErrDatabaseOperation)
@@ -915,7 +925,52 @@ func removeTurnInput(ctx context.Context, tx *transaction, in domain.Incoming) e
 	return nil
 }
 
+func hasToolReceipt(ctx context.Context, tx *transaction, in domain.Incoming) (bool, error) {
+	var chat, thread, message, author int64
+	err := tx.QueryRowContext(ctx, `SELECT chat_id,thread_id,source_message_id,author_id FROM tool_receipts WHERE update_id=?`, in.UpdateID).Scan(&chat, &thread, &message, &author)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, safeQueryError(ctx, err)
+	}
+	if chat != in.Key.ChatID || thread != in.Key.ThreadID || message != in.MessageID || in.Author == nil || in.Author.ID != author {
+		return false, ErrUpdateConflict
+	}
+	return true, nil
+}
+
+// A receipt acknowledges the handoff only. The tool owns delivery and billing.
+func finishTool(ctx context.Context, tx *transaction, claim app.Claim, name, resultID string) error {
+	in := claim.Incoming
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tool_receipts
+  (update_id,chat_id,thread_id,source_message_id,author_id,tool_name,result_id)
+  VALUES (?,?,?,?,?,?,?)`, in.UpdateID, in.Key.ChatID, in.Key.ThreadID, in.MessageID, in.Author.ID, name, resultID); err != nil {
+		return databaseError(ctx, err, ErrDatabaseOperation)
+	}
+	if err := removeTurnInput(ctx, tx, in); err != nil {
+		return err
+	}
+	result, err := tx.ExecContext(ctx, `DELETE FROM processed_updates WHERE update_id=? AND state='processing'
+  AND processing_owner=? AND processing_version=?`, in.UpdateID, claim.OwnerToken, claim.Version)
+	if err != nil {
+		return databaseError(ctx, err, ErrDatabaseOperation)
+	}
+	if !oneRowAffected(result) {
+		return ErrLeaseLost
+	}
+	if err := advanceLastUpdate(ctx, tx, in.Key, in.UpdateID); err != nil {
+		return err
+	}
+	return releaseConversation(ctx, tx, in.Key, claim.OwnerToken, claim.Version)
+}
+
 func cleanupStale(ctx context.Context, tx *transaction) error {
+	if _, err := tx.ExecContext(ctx, `DELETE FROM tool_receipts WHERE update_id IN (
+ SELECT update_id FROM tool_receipts WHERE created_at < julianday('now') - ?
+ ORDER BY created_at LIMIT ?)`, processedUpdateRetention.Hours()/24, cleanupBatchSize); err != nil {
+		return databaseError(ctx, err, ErrDatabaseOperation)
+	}
 	_, err := tx.ExecContext(ctx, `
 		DELETE FROM processed_updates
 		WHERE update_id IN (

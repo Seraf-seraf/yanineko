@@ -137,10 +137,10 @@ func TestImageOrderMigrationFromSchema004PreservesConversation(t *testing.T) {
 		t.Fatalf("repeat 005: %v", err)
 	}
 	var messages, contexts, applied int
-	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM conversation_messages WHERE chat_id=-100 AND thread_id=2 AND content='old dialog' AND author_id=456`).Scan(&messages); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM conversation_messages WHERE chat_id=-100 AND thread_id=2 AND content='old dialog' AND author_id=456 AND profile_id='default'`).Scan(&messages); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM model_contexts WHERE chat_id=-100 AND thread_id=2 AND through_message_order=1 AND items_json='[]'`).Scan(&contexts); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM model_contexts WHERE chat_id=-100 AND thread_id=2 AND through_message_order=1 AND items_json='[]' AND profile_id='default'`).Scan(&contexts); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM yanineko_schema_migrations WHERE version=5`).Scan(&applied); err != nil {
@@ -405,4 +405,34 @@ func imageTestOrder(id string, botID, authorID int64, now time.Time) domain.Imag
 		Key: domain.ConversationKey{ChatID: -100, ThreadID: 2}, State: domain.Draft, Version: 1,
 		Prompt: "test prompt", CreatedAt: now, ChooseBy: now.Add(time.Minute), NextAt: now,
 	}
+}
+
+func TestImageProposalOwnsTurnAndCommitsOnce(t *testing.T) {
+	ctx := t.Context()
+	store := openImageTestStore(t, ":memory:")
+	draft := imageTestOrder("tool-order", 11, 55, time.Now())
+	in := domain.Incoming{UpdateID: draft.UpdateID, Key: draft.Key, MessageID: draft.SourceID, Author: &domain.Author{ID: 55}, Kind: domain.MessageText, Text: "нарисуй себя", AllowProposals: true}
+	stale := beginClaimed(t, ctx, store, in)
+	if _, err := store.db.Exec("UPDATE conversations SET lease_until=0"); err != nil {
+		t.Fatal(err)
+	}
+	claim := beginClaimed(t, ctx, store, in)
+	if _, err := store.CommitImageProposal(ctx, stale, draft); !errors.Is(err, ErrLeaseLost) {
+		t.Fatalf("stale claim: %v", err)
+	}
+	if _, err := store.CommitImageProposal(ctx, claim, draft); err != nil {
+		t.Fatal(err)
+	}
+	duplicate, err := store.Begin(ctx, in, app.ConversationLeaseDuration)
+	if err != nil || duplicate.Status != app.BeginDelegated {
+		t.Fatalf("duplicate: %+v %v", duplicate, err)
+	}
+	var orders, receipts, messages, updates int
+	if err := store.db.QueryRow(`SELECT (SELECT count(*) FROM image_orders),(SELECT count(*) FROM tool_receipts),
+ (SELECT count(*) FROM conversation_messages),(SELECT count(*) FROM processed_updates)`).Scan(&orders, &receipts, &messages, &updates); err != nil || orders != 1 || receipts != 1 || messages != 0 || updates != 0 {
+		t.Fatalf("orders %d receipts %d messages %d updates %d: %v", orders, receipts, messages, updates, err)
+	}
+	in.MessageID++
+	in.UpdateID++
+	beginClaimed(t, ctx, store, in)
 }

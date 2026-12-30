@@ -18,6 +18,7 @@ const ConversationLeaseDuration = 50 * time.Second
 const DeliveryLeaseDuration = 10 * time.Second
 const MaxConversationTextBytes = 48 * 1024
 const MaxTelegramMessageRunes = domain.MaxOutgoingTextRunes
+const ResponseSaveMargin = 8 * time.Second
 const MediaResponseTimeout = 22 * time.Second
 
 var ErrBusy = errors.New("conversation update is already processing")
@@ -33,6 +34,7 @@ const (
 	BeginSent
 	BeginBusy
 	BeginUnknown
+	BeginDelegated
 )
 
 type Claim struct {
@@ -114,6 +116,9 @@ func (s Service) Handle(ctx context.Context, incoming domain.Incoming) error {
 	}
 	claimStage := observability.Start(ctx, incoming.UpdateID, "conversation_claim")
 	incoming.ProfileID = s.Persona.ID
+	if len(incoming.Images) > 0 || incoming.MediaUnavailable {
+		incoming.AllowProposals = false
+	}
 	result, err := s.Store.Begin(ctx, incoming, ConversationLeaseDuration)
 	if err != nil {
 		claimStage.Fail(ctx, "store_begin_failed")
@@ -124,7 +129,7 @@ func (s Service) Handle(ctx context.Context, incoming domain.Incoming) error {
 	case BeginBusy:
 		claimStage.Warn(ctx, "conversation_busy", "status", beginStatusName(result.Status))
 		return ErrBusy
-	case BeginSent:
+	case BeginSent, BeginDelegated:
 		claimStage.Outcome(ctx, "already_processed", "status", beginStatusName(result.Status))
 		return nil
 	case BeginUnknown:
@@ -204,6 +209,11 @@ func (s Service) processClaim(ctx context.Context, claim Claim) error {
 		}
 	}
 
+	turn := turnFor(claim.Incoming, s.Tools)
+	required := claim.Incoming.RequestedTool
+	if required != "" && turn.proposal(required) == nil {
+		return s.notice(ctx, claim, "Сейчас эта команда недоступна.")
+	}
 	modelContextStage := observability.Start(ctx, claim.Incoming.UpdateID, "model_context_load")
 	modelContext, err := s.Store.ModelContext(ctx, claim)
 	if err != nil {
@@ -227,19 +237,46 @@ func (s Service) processClaim(ctx context.Context, claim Claim) error {
 	if len(claim.Incoming.Images) > 0 {
 		responseContext, cancelResponse = context.WithTimeout(ctx, MediaResponseTimeout)
 		defer cancelResponse()
+	} else if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > ResponseSaveMargin {
+		responseContext, cancelResponse = context.WithDeadline(ctx, deadline.Add(-ResponseSaveMargin))
+		defer cancelResponse()
+	}
+	instructions := s.instructions()
+	if required != "" {
+		instructions += "\nПользователь явно вызвал инструмент " + required + ". Последнее сообщение содержит аргументы команды. При необходимости сначала прочитай сведения из базы знаний."
 	}
 	result, err := s.Responder.Respond(responseContext, domain.AgentRequest{
 		UpdateID:     claim.Incoming.UpdateID,
-		Instructions: s.instructions(),
+		Instructions: instructions,
 		RequiredTool: claim.Incoming.RequestedTool,
 		Context:      modelContext,
 		Messages:     history,
-	}, NewTurn(claim.Incoming.UpdateID, s.Tools))
+	}, turn)
 	if err != nil {
 		responseStage.Outcome(ctx, "failed", "code", "response_generation_failed")
+		if required != "" && ctx.Err() == nil {
+			return s.notice(ctx, claim, "Не получилось подготовить заказ. Попробуй ещё раз.")
+		}
 		return s.abort(ctx, claim, errors.Join(errors.New("response generation failed"), err))
 	}
 	responseStage.Complete(ctx)
+	if result.Proposal != nil {
+		err := turn.commit(ctx, claim, *result.Proposal)
+		if errors.Is(err, ErrInvalidToolCall) {
+			return s.notice(ctx, claim, "Не удалось разобрать запрос. Уточни описание.")
+		}
+		var rejected ToolRejection
+		if errors.As(err, &rejected) {
+			return s.notice(ctx, claim, string(rejected))
+		}
+		if err != nil {
+			return s.abort(ctx, claim, err)
+		}
+		return nil
+	}
+	if required != "" {
+		return s.notice(ctx, claim, "Не получилось подготовить заказ. Уточни описание.")
+	}
 	response := strings.TrimSpace(result.Text)
 	if response == "" {
 		observability.Start(ctx, claim.Incoming.UpdateID, "response_validation").Fail(ctx, "empty_response")
@@ -350,6 +387,8 @@ func beginStatusName(status BeginStatus) string {
 		return "claimed"
 	case BeginReady:
 		return "delivery_ready"
+	case BeginDelegated:
+		return "delegated"
 	case BeginSent:
 		return "already_sent"
 	case BeginBusy:
