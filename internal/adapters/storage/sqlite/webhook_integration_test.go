@@ -221,6 +221,7 @@ type integrationUpdate struct {
 }
 
 type integrationResponseCall struct {
+	cache   domain.ModelContext
 	prompt  string
 	history []domain.Message
 }
@@ -242,6 +243,7 @@ func (r *integrationResponder) Respond(ctx context.Context, request domain.Agent
 		return domain.AgentResult{}, err
 	}
 	r.calls = append(r.calls, integrationResponseCall{
+		cache:   request.Context,
 		prompt:  request.Instructions,
 		history: append([]domain.Message(nil), request.Messages...),
 	})
@@ -311,8 +313,8 @@ func TestProfileSwitchKeepsSeparateHistories(t *testing.T) {
 		if n == 1 && len(call.history) != 1 {
 			t.Fatalf("previous history: %v", call.history)
 		}
-		if n == 2 && (len(call.history) != 3 || call.history[0].Text != "first" || call.history[1].Text != "reply-1") {
-			t.Fatalf("restored wrong history: %v", call.history)
+		if n == 2 && (!call.cache.Initialized || call.cache.ThroughMessageOrder != 2 || len(call.history) != 1 || call.history[0].UpdateID != 3) {
+			t.Fatalf("lost compacted context: %+v, history: %+v", call.cache, call.history)
 		}
 	}
 	pending := sampleIncoming(4, 44, domain.MessageText, "old private command")

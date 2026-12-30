@@ -572,10 +572,9 @@ func (s *Store) commitResponse(ctx context.Context, claim app.Claim, response st
 			return databaseError(ctx, err, ErrDatabaseOperation)
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO model_contexts (chat_id, thread_id, through_message_order, items_json,profile_id)
+			INSERT INTO model_contexts (chat_id, thread_id, through_message_order, items_json, profile_id)
 			VALUES (?, ?, ?, ?, ?)
-			ON CONFLICT (chat_id, thread_id) DO UPDATE SET
-				profile_id = excluded.profile_id,
+			ON CONFLICT (chat_id, thread_id, profile_id) DO UPDATE SET
 				through_message_order = excluded.through_message_order,
 				items_json = excluded.items_json,
 				updated_at = julianday('now')`,
