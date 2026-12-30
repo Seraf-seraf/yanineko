@@ -82,7 +82,7 @@ type Store interface {
 }
 
 type Responder interface {
-	Respond(context.Context, domain.AgentRequest, domain.AgentMemory) (domain.AgentResult, error)
+	Respond(context.Context, domain.AgentRequest, domain.AgentTools) (domain.AgentResult, error)
 }
 
 type MediaDescriber interface {
@@ -98,7 +98,7 @@ type Service struct {
 	Store          Store
 	Responder      Responder
 	MediaDescriber MediaDescriber
-	Memory         domain.AgentMemory
+	Tools          []Tool
 	Messenger      Messenger
 }
 
@@ -221,7 +221,7 @@ func (s Service) processClaim(ctx context.Context, claim Claim) error {
 		Instructions: s.SystemPrompt,
 		Context:      modelContext,
 		Messages:     history,
-	}, s.Memory)
+	}, NewTurn(claim.Incoming.UpdateID, s.Tools))
 	if err != nil {
 		responseStage.Outcome(ctx, "failed", "code", "response_generation_failed")
 		return s.abort(ctx, claim, errors.Join(errors.New("response generation failed"), err))

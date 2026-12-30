@@ -449,7 +449,7 @@ func (d *testMediaDescriber) Describe(_ context.Context, _ int64, images []domai
 	return d.description, d.err
 }
 
-func (r *testResponder) Respond(_ context.Context, request domain.AgentRequest, _ domain.AgentMemory) (domain.AgentResult, error) {
+func (r *testResponder) Respond(_ context.Context, request domain.AgentRequest, _ domain.AgentTools) (domain.AgentResult, error) {
 	r.calls++
 	r.request = request
 	if r.err != nil {

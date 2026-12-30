@@ -16,15 +16,45 @@ type ModelContext struct {
 type AgentRequest struct {
 	UpdateID     int64
 	Instructions string
+	RequiredTool string
 	Context      ModelContext
 	Messages     []Message
 }
 
 type AgentResult struct {
+	Proposal  *ToolCall
 	Text      string
 	ItemsJSON json.RawMessage
 }
 
-type AgentMemory interface {
-	Search(context.Context, string) (string, error)
+// ToolSpec describes a capability of this turn without provider-specific types.
+type ToolSpec struct {
+	Name        string
+	Description string
+	Parameters  map[string]any
+	Proposal    bool
+}
+
+type ToolCall struct {
+	CallID    string `json:"call_id"`
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
+}
+
+type ToolImage struct {
+	Key   string
+	Label string
+	Image Image
+}
+
+type ToolOutput struct {
+	Text    string
+	Images  []ToolImage
+	FactIDs []string
+}
+
+// AgentTools only gives the model adapter access to read operations.
+type AgentTools interface {
+	Specs() []ToolSpec
+	Read(context.Context, ToolCall) (ToolOutput, error)
 }

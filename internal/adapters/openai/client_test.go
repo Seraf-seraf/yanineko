@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"github.com/openai/openai-go/v3/responses"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Seraf-seraf/yanineko/internal/app"
 	"github.com/Seraf-seraf/yanineko/internal/domain"
 	"github.com/openai/openai-go/v3/shared"
 )
@@ -342,6 +344,17 @@ func TestRespondStoresTheSameTextThatFitsTelegram(t *testing.T) {
 	}
 }
 
+func TestFunctionCallsPreserveRegisteredNameAndID(t *testing.T) {
+	var response responses.Response
+	if err := json.Unmarshal([]byte(`{"output":[{"type":"function_call","call_id":"lookup-1","name":"lookup_time","arguments":"{}"}]}`), &response); err != nil {
+		t.Fatal(err)
+	}
+	calls, err := functionCalls(response.Output)
+	if err != nil || len(calls) != 1 || calls[0].Name != "lookup_time" || calls[0].CallID != "lookup-1" {
+		t.Fatalf("calls = %+v, err = %v", calls, err)
+	}
+}
+
 func TestRespondRunsLocalWorldMemoryTool(t *testing.T) {
 	var logOutput bytes.Buffer
 	previousLogger := slog.Default()
@@ -373,7 +386,7 @@ func TestRespondRunsLocalWorldMemoryTool(t *testing.T) {
 				t.Errorf("tools = %v, want one local memory tool", request["tools"])
 			} else {
 				tool, _ := tools[0].(map[string]any)
-				if tool["name"] != memoryToolName || tool["strict"] != true {
+				if tool["name"] != app.MemoryToolName || tool["strict"] != true {
 					t.Errorf("tool config = %v", tool)
 				}
 			}
@@ -389,14 +402,14 @@ func TestRespondRunsLocalWorldMemoryTool(t *testing.T) {
 	}))
 	defer server.Close()
 
-	memory := &fakeMemory{result: `{"query":"RESULT_QUERY_MARKER","facts":[{"id":"anime.aya","subject":"Ая","canon":"anime","summary":"FACT_CONTENT_MARKER"}]}`}
+	memory := &fakeMemory{result: `{"query":"RESULT_QUERY_MARKER","facts":[{"id":"anime.aya","subject":"Ая","kind":"text","summary":"FACT_CONTENT_MARKER"}]}`}
 	client := newClient("synthetic-openai-key", "model", server.URL, server.Client())
 	request := domain.AgentRequest{
 		UpdateID:     654,
 		Instructions: "PROMPT_ONLY_MARKER",
 		Messages:     []domain.Message{{Role: domain.RoleUser, Text: "MESSAGE_ONLY_MARKER"}},
 	}
-	result, err := client.Respond(context.Background(), request, memory)
+	result, err := client.Respond(context.Background(), request, app.NewTurn(request.UpdateID, []app.Tool{app.MemoryTool(memory.Search)}))
 	if err != nil {
 		t.Fatalf("Respond() error = %v", err)
 	}
@@ -438,31 +451,6 @@ func TestRespondWithoutMemoryToolDoesNotLogSearch(t *testing.T) {
 	}
 	if strings.Contains(logOutput.String(), `"phase":"memory_search"`) {
 		t.Fatalf("logs contain a memory search phase without a call: %s", logOutput.String())
-	}
-}
-
-func TestRunMemoryCallValidatesJSONAndAllowsRussianQueriesByRuneCount(t *testing.T) {
-	memory := &fakeMemory{result: `{"facts":[]}`}
-	for _, arguments := range []string{
-		`{"query":"Янико","extra":true}`,
-		`{"query":"Янико"} {}`,
-		`{"query":"` + strings.Repeat("я", MaxMemoryQueryLength+1) + `"}`,
-		strings.Repeat("x", MaxMemoryArgumentsBytes+1),
-	} {
-		if _, err := runMemoryCall(context.Background(), 0, 1, memory, memoryCall{CallID: "call", Name: memoryToolName, Arguments: arguments}); !errors.Is(err, ErrInvalidRequest) {
-			t.Errorf("runMemoryCall(invalid) error = %v, want ErrInvalidRequest", err)
-		}
-	}
-	if memory.query != "" {
-		t.Fatalf("memory search was called for invalid arguments with query %q", memory.query)
-	}
-
-	query := strings.Repeat("я", 600)
-	if _, err := runMemoryCall(context.Background(), 0, 1, memory, memoryCall{CallID: "call", Name: memoryToolName, Arguments: `{"query":"` + query + `"}`}); err != nil {
-		t.Fatalf("runMemoryCall(valid Russian query) error = %v", err)
-	}
-	if memory.query != query {
-		t.Fatalf("memory query length = %d bytes, want all %d bytes", len(memory.query), len(query))
 	}
 }
 
@@ -618,9 +606,9 @@ type fakeMemory struct {
 	result string
 }
 
-func (m *fakeMemory) Search(_ context.Context, query string) (string, error) {
+func (m *fakeMemory) Search(_ context.Context, query string) (domain.ToolOutput, error) {
 	m.query = query
-	return m.result, nil
+	return domain.ToolOutput{Text: m.result}, nil
 }
 
 func requestWithUserMessage() domain.AgentRequest {

@@ -234,7 +234,7 @@ func (integrationMediaDescriber) Describe(_ context.Context, _ int64, _ []domain
 	return "На изображении чёрная кошка.", nil
 }
 
-func (r *integrationResponder) Respond(ctx context.Context, request domain.AgentRequest, _ domain.AgentMemory) (domain.AgentResult, error) {
+func (r *integrationResponder) Respond(ctx context.Context, request domain.AgentRequest, _ domain.AgentTools) (domain.AgentResult, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.AgentResult{}, err
 	}
