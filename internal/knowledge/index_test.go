@@ -4,33 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
+	"testing/fstest"
 )
-
-func TestDefaultSearchKeepsAnimeAndMangaCanonSeparate(t *testing.T) {
-	index, err := Default()
-	if err != nil {
-		t.Fatalf("Default() error = %v", err)
-	}
-
-	animeJSON, err := index.Search(context.Background(), "кто такая Яку-нэко")
-	if err != nil {
-		t.Fatalf("Search(anime) error = %v", err)
-	}
-	animeFacts := decodeFacts(t, animeJSON)
-	if len(animeFacts) == 0 || animeFacts[0].Canon != "anime" {
-		t.Fatalf("Search(anime) facts = %#v, want anime canon ranked first", animeFacts)
-	}
-
-	mangaJSON, err := index.Search(context.Background(), "зависимость Яку в манге")
-	if err != nil {
-		t.Fatalf("Search(manga) error = %v", err)
-	}
-	mangaFacts := decodeFacts(t, mangaJSON)
-	if len(mangaFacts) == 0 || mangaFacts[0].ID != "manga.yaku" || mangaFacts[0].Canon != "manga" || mangaFacts[0].SourceKind != "secondary_manga_reference" {
-		t.Fatalf("Search(manga) facts = %#v, want sourced manga-only fact", mangaFacts)
-	}
-}
 
 func TestDefaultSearchIncludesSeasonPlotAndNamedSideCharacters(t *testing.T) {
 	index, err := Default()
@@ -42,6 +19,8 @@ func TestDefaultSearchIncludesSeasonPlotAndNamedSideCharacters(t *testing.T) {
 		query string
 		id    string
 	}{
+		{query: "кто такая Яку-нэко", id: "anime.yaku"},
+		{query: "зависимость Яку в манге", id: "manga.yaku"},
 		{query: "что происходит в 12 серии", id: "anime.season1.ep12"},
 		{query: "Никотиновый демон", id: "anime.nicotine_demon"},
 		{query: "Пенпен-нэко после тайфуна", id: "anime.penpen"},
@@ -84,9 +63,7 @@ func TestSearchReturnsEmptyForUnknownCanonAndRejectsInvalidQuery(t *testing.T) {
 }
 
 type searchFact struct {
-	ID         string `json:"id"`
-	Canon      string `json:"canon"`
-	SourceKind string `json:"source_kind"`
+	ID string `json:"id"`
 }
 
 func decodeFacts(t *testing.T, value string) []searchFact {
@@ -98,4 +75,30 @@ func decodeFacts(t *testing.T, value string) []searchFact {
 		t.Fatalf("decode search result %s: %v", value, err)
 	}
 	return response.Facts
+}
+
+func TestCatalogScopesSearchAndKeepsFileOrder(t *testing.T) {
+	data := `{"active_role":"pilot","roles":[
+ {"id":"other","self":"other","facts":[{"id":"other","kind":"text","subject":"Ангар","summary":"Чужие данные"}]},
+ {"id":"pilot","self":"mira","facts":[
+ {"id":"mira","kind":"text","subject":"Мира","summary":"Пилот"},
+ {"id":"first","kind":"text","subject":"Ангар","summary":"Ключи на столе"},
+ {"id":"another","kind":"text","subject":"Ангар","summary":"Дверь закрыта"}]}]}`
+	files := fstest.MapFS{"canon.json": {Data: []byte(data)}}
+	index, err := load(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := index.Search(t.Context(), "Ангар")
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts := decodeFacts(t, got)
+	if index.Persona().SelfID != "mira" || len(facts) != 2 || facts[0].ID != "first" || facts[1].ID != "another" {
+		t.Fatalf("wrong profile or order: %s", got)
+	}
+	files["canon.json"].Data = []byte(strings.Replace(data, `"id":"first","kind":"text"`, `"id":"first","kind":"image","of":"typo","asset":"photo.jpg"`, 1))
+	if _, err = load(files); err == nil || !strings.Contains(err.Error(), "typo") {
+		t.Fatalf("missing reference error: %v", err)
+	}
 }

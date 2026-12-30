@@ -5,7 +5,6 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 	"unicode"
@@ -23,62 +22,13 @@ var corpus embed.FS
 
 var ErrInvalidQuery = errors.New("invalid world-memory query")
 
-type fact struct {
-	ID               string   `json:"id"`
-	Subject          string   `json:"subject"`
-	Aliases          []string `json:"aliases"`
-	Canon            string   `json:"canon"`
-	Priority         int      `json:"priority"`
-	Summary          string   `json:"summary"`
-	Source           string   `json:"source"`
-	SourceKind       string   `json:"source_kind"`
-	Supplemental     string   `json:"supplemental_source,omitempty"`
-	SupplementalKind string   `json:"supplemental_kind,omitempty"`
-	AsOf             string   `json:"as_of,omitempty"`
-}
-
 type result struct {
-	ID         string `json:"id"`
-	Subject    string `json:"subject"`
-	Canon      string `json:"canon"`
-	Summary    string `json:"summary"`
-	Source     string `json:"source"`
-	SourceKind string `json:"source_kind"`
-	AsOf       string `json:"as_of,omitempty"`
-}
-
-type document struct {
-	SnapshotDate string `json:"snapshot_date"`
-	Facts        []fact `json:"facts"`
-}
-
-type Index struct {
-	items []fact
-}
-
-func Default() (*Index, error) {
-	data, err := corpus.ReadFile("canon.json")
-	if err != nil {
-		return nil, errors.New("load bundled world memory")
-	}
-	var source document
-	if err := json.Unmarshal(data, &source); err != nil {
-		return nil, errors.New("parse bundled world memory")
-	}
-	if len(source.Facts) == 0 {
-		return nil, errors.New("bundled world memory is empty")
-	}
-	seen := make(map[string]struct{}, len(source.Facts))
-	for _, item := range source.Facts {
-		if item.ID == "" || item.Subject == "" || item.Summary == "" || item.Source == "" || (item.Canon != "anime" && item.Canon != "manga") {
-			return nil, fmt.Errorf("invalid bundled world-memory fact %q", item.ID)
-		}
-		if _, exists := seen[item.ID]; exists {
-			return nil, fmt.Errorf("duplicate bundled world-memory fact %q", item.ID)
-		}
-		seen[item.ID] = struct{}{}
-	}
-	return &Index{items: source.Facts}, nil
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	Subject string `json:"subject"`
+	Summary string `json:"summary"`
+	Source  string `json:"source,omitempty"`
+	Of      string `json:"of,omitempty"`
 }
 
 func (i *Index) Search(ctx context.Context, query string) (string, error) {
@@ -105,46 +55,30 @@ func (i *Index) Search(ctx context.Context, query string) (string, error) {
 		}
 	}
 	sort.SliceStable(matches, func(left int, right int) bool {
-		if matches[left].score != matches[right].score {
-			return matches[left].score > matches[right].score
-		}
-		if matches[left].fact.Priority != matches[right].fact.Priority {
-			return matches[left].fact.Priority < matches[right].fact.Priority
-		}
-		return matches[left].fact.ID < matches[right].fact.ID
+		return matches[left].score > matches[right].score
 	})
 	if len(matches) > maxResults {
 		matches = matches[:maxResults]
 	}
 	results := make([]result, 0, len(matches))
 	for _, item := range matches {
-		results = append(results, result{
-			ID: item.fact.ID, Subject: item.fact.Subject, Canon: item.fact.Canon,
-			Summary: item.fact.Summary, Source: item.fact.Source,
-			SourceKind: item.fact.SourceKind, AsOf: item.fact.AsOf,
-		})
+		f := item.fact
+		results = append(results, result{ID: f.ID, Kind: f.Kind, Subject: f.Subject, Summary: f.Summary, Source: f.Source, Of: f.Of})
 	}
-	if len(results) == 0 {
-		return `{"query":` + quote(query) + `,"facts":[],"message":"В локальной базе точного факта нет."}`, nil
-	}
-	data, err := json.Marshal(struct {
-		Query string   `json:"query"`
-		Facts []result `json:"facts"`
-	}{Query: query, Facts: results})
-	if err != nil {
-		return "", errors.New("encode world-memory results")
-	}
-	for len(results) > 1 && len(data) > maxResultBytes {
-		results = results[:len(results)-1]
-		data, err = json.Marshal(struct {
+	for len(results) > 0 {
+		data, err := json.Marshal(struct {
 			Query string   `json:"query"`
 			Facts []result `json:"facts"`
-		}{Query: query, Facts: results})
+		}{query, results})
 		if err != nil {
-			return "", errors.New("encode world-memory results")
+			return "", err
 		}
+		if len(data) <= maxResultBytes {
+			return string(data), nil
+		}
+		results = results[:len(results)-1]
 	}
-	return string(data), nil
+	return `{"query":` + quote(query) + `,"facts":[],"message":"В локальной базе точного факта нет."}`, nil
 }
 
 func relevance(query string, queryTokens []string, item fact) int {
