@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"github.com/openai/openai-go/v3/responses"
 	"io"
 	"log/slog"
 	"net/http"
@@ -17,9 +16,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/openai/openai-go/v3/responses"
+	"github.com/openai/openai-go/v3/shared"
+
 	"github.com/Seraf-seraf/yanineko/internal/app"
 	"github.com/Seraf-seraf/yanineko/internal/domain"
-	"github.com/openai/openai-go/v3/shared"
 )
 
 func TestRespondUsesResponsesAPIAndReturnsOpaqueState(t *testing.T) {

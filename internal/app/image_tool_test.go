@@ -3,8 +3,9 @@ package app
 import (
 	"context"
 	"errors"
-	"github.com/Seraf-seraf/yanineko/internal/domain"
 	"testing"
+
+	"github.com/Seraf-seraf/yanineko/internal/domain"
 )
 
 type draftCapture struct {
