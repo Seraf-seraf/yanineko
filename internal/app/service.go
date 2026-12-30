@@ -38,6 +38,7 @@ const (
 )
 
 type Claim struct {
+	Resumed    bool
 	Incoming   domain.Incoming
 	OwnerToken string
 	Version    int64
@@ -116,9 +117,7 @@ func (s Service) Handle(ctx context.Context, incoming domain.Incoming) error {
 	}
 	claimStage := observability.Start(ctx, incoming.UpdateID, "conversation_claim")
 	incoming.ProfileID = s.Persona.ID
-	if len(incoming.Images) > 0 || incoming.MediaUnavailable {
-		incoming.AllowProposals = false
-	}
+	incoming.AllowProposals = canPropose(incoming, s.Tools)
 	result, err := s.Store.Begin(ctx, incoming, ConversationLeaseDuration)
 	if err != nil {
 		claimStage.Fail(ctx, "store_begin_failed")
@@ -254,8 +253,8 @@ func (s Service) processClaim(ctx context.Context, claim Claim) error {
 	}, turn)
 	if err != nil {
 		responseStage.Outcome(ctx, "failed", "code", "response_generation_failed")
-		if required != "" && ctx.Err() == nil {
-			return s.notice(ctx, claim, "Не получилось подготовить заказ. Попробуй ещё раз.")
+		if claim.Resumed && ctx.Err() == nil {
+			return s.notice(ctx, claim, "Не получилось ответить. Попробуй ещё раз.")
 		}
 		return s.abort(ctx, claim, errors.Join(errors.New("response generation failed"), err))
 	}

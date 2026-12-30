@@ -72,10 +72,24 @@ func decodeArguments(raw string, target any) error {
 	return nil
 }
 
+// Persist the effective permission, including feature flags, before Begin.
+// Re-check the current registry on resume so disabling a tool takes effect.
+func canPropose(in domain.Incoming, tools []Tool) bool {
+	if !in.AllowProposals || in.Author == nil || in.Author.ID <= 0 || len(in.Images) > 0 || in.MediaUnavailable {
+		return false
+	}
+	for _, tool := range tools {
+		if tool.Spec.Proposal && tool.Propose != nil && (in.RequestedTool == "" || in.RequestedTool == tool.Spec.Name) {
+			return true
+		}
+	}
+	return false
+}
+
 func turnFor(in domain.Incoming, tools []Tool) *Turn {
 	var allowed []Tool
 	for _, tool := range tools {
-		if tool.Spec.Proposal && (!in.AllowProposals || in.Author == nil || in.Author.ID <= 0 || len(in.Images) > 0 || in.MediaUnavailable || in.RequestedTool != "" && in.RequestedTool != tool.Spec.Name) {
+		if tool.Spec.Proposal && (!in.AllowProposals || in.RequestedTool != "" && in.RequestedTool != tool.Spec.Name) {
 			continue
 		}
 		allowed = append(allowed, tool)

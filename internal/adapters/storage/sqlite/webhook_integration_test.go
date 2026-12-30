@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -225,7 +226,9 @@ type integrationResponseCall struct {
 }
 
 type integrationResponder struct {
-	calls []integrationResponseCall
+	calls   []integrationResponseCall
+	fail    bool
+	offered []bool
 }
 
 type integrationMediaDescriber struct{}
@@ -234,7 +237,7 @@ func (integrationMediaDescriber) Describe(_ context.Context, _ int64, _ []domain
 	return "На изображении чёрная кошка.", nil
 }
 
-func (r *integrationResponder) Respond(ctx context.Context, request domain.AgentRequest, _ domain.AgentTools) (domain.AgentResult, error) {
+func (r *integrationResponder) Respond(ctx context.Context, request domain.AgentRequest, tools domain.AgentTools) (domain.AgentResult, error) {
 	if err := ctx.Err(); err != nil {
 		return domain.AgentResult{}, err
 	}
@@ -242,6 +245,14 @@ func (r *integrationResponder) Respond(ctx context.Context, request domain.Agent
 		prompt:  request.Instructions,
 		history: append([]domain.Message(nil), request.Messages...),
 	})
+	hasProposal := false
+	for _, spec := range tools.Specs() {
+		hasProposal = hasProposal || spec.Proposal
+	}
+	r.offered = append(r.offered, hasProposal)
+	if r.fail {
+		return domain.AgentResult{}, errors.New("temporary response error")
+	}
 	return domain.AgentResult{Text: "reply-" + strconv.Itoa(len(r.calls)), ItemsJSON: []byte("[]")}, nil
 }
 
@@ -348,5 +359,47 @@ func TestRetryAfterReplyThreadNormalization(t *testing.T) {
 	repeated, err := store.Begin(t.Context(), message, app.ConversationLeaseDuration)
 	if err != nil || repeated.Status != app.BeginReady || repeated.Claim.Incoming.Key != claim.Incoming.Key {
 		t.Fatalf("lost existing delivery %+v %v", repeated, err)
+	}
+}
+
+func TestResumeAfterModelFailure(t *testing.T) {
+	for _, scenario := range []string{"changed profile", "orders enabled", "second failure"} {
+		t.Run(scenario, func(t *testing.T) {
+			store := openImageTestStore(t, ":memory:")
+			responder := &integrationResponder{fail: true}
+			messenger := &integrationMessenger{}
+			service := app.Service{Store: store, Responder: responder, Messenger: messenger, SystemPrompt: "app", Persona: domain.Persona{ID: "first", Subject: "Первая"}}
+			in := sampleIncoming(101, 7, domain.MessageText, "нарисуй себя")
+			in.Author = &domain.Author{ID: 65}
+			in.AllowProposals = true
+			if err := service.Handle(t.Context(), in); err == nil {
+				t.Fatal("first failure must allow Telegram to retry")
+			}
+			if scenario == "changed profile" {
+				service.Persona = domain.Persona{ID: "second", Subject: "Вторая"}
+			}
+			responder.fail = scenario == "second failure"
+			service.Tools = []app.Tool{app.ImageTool(app.ImageOrders{Store: store, BotID: 123}, store)}
+			if err := service.Handle(t.Context(), in); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+			if len(messenger.sent) != 1 || messenger.sent[0].ReplyToMessageID != in.MessageID {
+				t.Fatalf("retry reply: %+v", messenger.sent)
+			}
+			if scenario == "changed profile" {
+				if len(responder.calls) != 1 || !strings.Contains(messenger.sent[0].Text, "Роль сменилась") {
+					t.Fatal("old request reached a new character")
+				}
+			} else if len(responder.calls) != 2 || responder.offered[1] || len(responder.calls[1].history) != 1 || responder.calls[1].history[0].Text != in.Text {
+				t.Fatalf("lost original request or changed permissions: %+v", responder)
+			}
+			responder.fail = false
+			in.UpdateID++
+			in.MessageID++
+			in.Text = "новый запрос"
+			if err := service.Handle(t.Context(), in); err != nil || !responder.offered[len(responder.offered)-1] {
+				t.Fatalf("next request blocked: %v", err)
+			}
+		})
 	}
 }

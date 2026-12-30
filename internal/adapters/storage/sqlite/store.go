@@ -789,17 +789,8 @@ func (s *Store) Release(ctx context.Context, claim app.Claim) error {
 	if !claimOwns(conversation, update, claim) {
 		return ErrLeaseLost
 	}
-	result, err := tx.ExecContext(ctx, `
-		DELETE FROM processed_updates
-		WHERE update_id = ? AND state = 'processing'
-		  AND processing_owner = ? AND processing_version = ?`,
-		claim.Incoming.UpdateID, claim.OwnerToken, claim.Version)
-	if err != nil {
-		return databaseError(ctx, err, ErrDatabaseOperation)
-	}
-	if !oneRowAffected(result) {
-		return ErrLeaseLost
-	}
+	// A retry must reclaim the same update before a later message moves the
+	// history cursor. Keep the captured profile, author and permissions.
 	if err := releaseConversation(ctx, tx, claim.Incoming.Key, claim.OwnerToken, claim.Version); err != nil {
 		return err
 	}
@@ -832,7 +823,7 @@ func (s *Store) beginExisting(ctx context.Context, tx *transaction, conversation
 			WHERE update_id = ? AND state = 'processing'`, owner, version, update.UpdateID); err != nil {
 			return app.BeginResult{}, databaseError(ctx, err, ErrDatabaseOperation)
 		}
-		claim.OwnerToken, claim.Version = owner, version
+		claim.OwnerToken, claim.Version, claim.Resumed = owner, version, true
 		return app.BeginResult{Status: app.BeginClaimed, Claim: claim}, nil
 	case "ready":
 		return app.BeginResult{Status: app.BeginReady, Claim: claim}, nil
@@ -879,7 +870,7 @@ func (s *Store) beginEarlierPending(ctx context.Context, tx *transaction, conver
 			WHERE update_id = ? AND state = 'processing'`, owner, version, update.UpdateID); err != nil {
 			return app.BeginResult{}, false, databaseError(ctx, err, ErrDatabaseOperation)
 		}
-		claim.OwnerToken, claim.Version = owner, version
+		claim.OwnerToken, claim.Version, claim.Resumed = owner, version, true
 		return app.BeginResult{Status: app.BeginClaimed, Claim: claim, RetryCurrent: true}, true, nil
 	case "ready":
 		return app.BeginResult{Status: app.BeginReady, Claim: claim, RetryCurrent: true}, true, nil

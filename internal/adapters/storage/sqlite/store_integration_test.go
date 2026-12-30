@@ -122,6 +122,7 @@ func TestSQLiteStoreWithRealDriver(t *testing.T) {
 	if err := store.Release(ctx, secondClaim); err != nil {
 		t.Fatalf("release retry before generation: %v", err)
 	}
+	commitTurn(t, ctx, store, second, "reply after retry")
 
 	about := sampleIncoming(102, 1, domain.MessageAbout, "/about")
 	aboutClaim := beginClaimed(t, ctx, store, about)
@@ -159,6 +160,7 @@ func TestSQLiteStoreWithRealDriver(t *testing.T) {
 	if err := store.Release(ctx, newClaim); err != nil {
 		t.Fatalf("release fenced claim: %v", err)
 	}
+	commitTurn(t, ctx, store, fenced, "reply after retry")
 
 	expired := sampleIncoming(104, 1, domain.MessageAbout, "/about")
 	expiredClaim := beginClaimed(t, ctx, store, expired)
@@ -197,10 +199,11 @@ func TestSQLiteStoreWithRealDriver(t *testing.T) {
 	if err := store.Release(ctx, afterExpiredResult.Claim); err != nil {
 		t.Fatalf("release update after expired delivery: %v", err)
 	}
+	commitTurn(t, ctx, store, afterExpired, "reply after retry")
 
 	older := sampleIncoming(99, 1, domain.MessageText, "lower update identifier")
 	olderResult, err := store.Begin(ctx, older, app.ConversationLeaseDuration)
-	if err != nil || olderResult.Status != app.BeginClaimed {
+	if err != nil || olderResult.Status != app.BeginClaimed || olderResult.Claim.Incoming.UpdateID != older.UpdateID {
 		t.Fatalf("unseen lower update identifier = (%v, %v), want claimed", olderResult.Status, err)
 	}
 	if err := store.Release(ctx, olderResult.Claim); err != nil {
