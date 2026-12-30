@@ -905,7 +905,7 @@ func insertArchivedUserMessage(ctx context.Context, tx *transaction, in domain.I
 		INSERT INTO conversation_messages (chat_id, thread_id, update_id, archive_order, role, content, author_id, author_username, author_name, author_order,profile_id)
 		VALUES (?, ?, ?, (SELECT COALESCE(MAX(archive_order), 0) + 1 FROM conversation_messages WHERE chat_id = ? AND thread_id = ?), 'user', ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (chat_id, thread_id, update_id, role) DO NOTHING`,
-		key.ChatID, key.ThreadID, in.UpdateID, key.ChatID, key.ThreadID, in.Text, authorID(author), authorUsername(author), authorName(author), authorOrder(author), in.ProfileID); err != nil {
+		key.ChatID, key.ThreadID, in.UpdateID, key.ChatID, key.ThreadID, app.InitialTranscript(in), authorID(author), authorUsername(author), authorName(author), authorOrder(author), in.ProfileID); err != nil {
 		return databaseError(ctx, err, ErrDatabaseOperation)
 	}
 	return nil

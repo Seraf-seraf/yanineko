@@ -188,6 +188,9 @@ func (s Service) processClaim(ctx context.Context, claim Claim) error {
 		description, err := s.MediaDescriber.Describe(ctx, claim.Incoming.UpdateID, claim.Incoming.Images)
 		if err != nil {
 			descriptionStage.Outcome(ctx, "failed", "code", "media_description_failed")
+			if claim.Resumed && ctx.Err() == nil {
+				return s.notice(ctx, claim, "Не удалось разобрать вложение. Отправь его ещё раз.")
+			}
 			return s.abort(ctx, claim, errors.Join(errors.New("describe incoming media failed"), err))
 		}
 		transcript, err := appendMediaDescription(claim.Incoming.Text, description)
@@ -201,7 +204,7 @@ func (s Service) processClaim(ctx context.Context, claim Claim) error {
 		}
 		descriptionStage.Complete(ctx, "image_count", len(claim.Incoming.Images), "description_runes", len([]rune(description)))
 	} else if claim.Incoming.MediaUnavailable {
-		transcript := strings.TrimSpace(claim.Incoming.Text) + "\n\n[Вложение не удалось загрузить или разобрать.]"
+		transcript := InitialTranscript(claim.Incoming)
 		if err := s.Store.UpdateUserMessage(ctx, claim, transcript); err != nil {
 			observability.Start(ctx, claim.Incoming.UpdateID, "media_description").Fail(ctx, "archive_media_error_failed")
 			return s.abort(ctx, claim, errors.Join(errors.New("save media error failed"), err))
@@ -332,6 +335,15 @@ func (s Service) notice(ctx context.Context, claim Claim, text string) error {
 		return err
 	}
 	return s.deliver(ctx, claim.Incoming.UpdateID)
+}
+
+// InitialTranscript records an unavailable attachment until Describe succeeds.
+// A later update can resume this turn without the original image bytes.
+func InitialTranscript(in domain.Incoming) string {
+	if len(in.Images) > 0 || in.MediaUnavailable {
+		return strings.TrimSpace(in.Text) + "\n\n[Вложение не удалось загрузить или разобрать.]"
+	}
+	return in.Text
 }
 
 func appendMediaDescription(message string, description string) (string, error) {

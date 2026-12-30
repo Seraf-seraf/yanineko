@@ -232,9 +232,12 @@ type integrationResponder struct {
 	offered []bool
 }
 
-type integrationMediaDescriber struct{}
+type integrationMediaDescriber struct{ err error }
 
-func (integrationMediaDescriber) Describe(_ context.Context, _ int64, _ []domain.Image) (string, error) {
+func (d integrationMediaDescriber) Describe(_ context.Context, _ int64, _ []domain.Image) (string, error) {
+	if d.err != nil {
+		return "", d.err
+	}
 	return "На изображении чёрная кошка.", nil
 }
 
@@ -401,6 +404,57 @@ func TestResumeAfterModelFailure(t *testing.T) {
 			in.Text = "новый запрос"
 			if err := service.Handle(t.Context(), in); err != nil || !responder.offered[len(responder.offered)-1] {
 				t.Fatalf("next request blocked: %v", err)
+			}
+		})
+	}
+}
+
+func TestResumeAfterPhotoDescriptionFailure(t *testing.T) {
+	for _, first := range []string{"next message", "photo retry", "second failure"} {
+		t.Run(first, func(t *testing.T) {
+			store := openImageTestStore(t, ":memory:")
+			responder := &integrationResponder{}
+			messenger := &integrationMessenger{}
+			service := app.Service{
+				Store: store, Responder: responder, Messenger: messenger,
+				MediaDescriber: integrationMediaDescriber{err: errors.New("temporary failure")},
+			}
+			photo := sampleIncoming(101, 7, domain.MessageText, "Что на фото?")
+			photo.Images = []domain.Image{{Data: []byte("photo bytes"), MIMEType: "image/png"}}
+			next := sampleIncoming(102, 7, domain.MessageText, "Как дела?")
+			ctx := t.Context()
+			if err := service.Handle(ctx, photo); err == nil {
+				t.Fatal("first failure must allow retry")
+			}
+			if first != "second failure" {
+				service.MediaDescriber = integrationMediaDescriber{}
+			}
+			if first == "next message" {
+				if err := service.Handle(ctx, next); !errors.Is(err, app.ErrBusy) {
+					t.Fatalf("expected retry of next message, got %v", err)
+				}
+			}
+			if err := service.Handle(ctx, photo); err != nil {
+				t.Fatal(err)
+			}
+			if len(messenger.sent) != 1 || messenger.sent[0].ReplyToMessageID != photo.MessageID {
+				t.Fatalf("photo replies: %+v", messenger.sent)
+			}
+			if first == "second failure" {
+				if len(responder.calls) != 0 || !strings.Contains(messenger.sent[0].Text, "вложение") {
+					t.Fatal("expected a single notice without asking the model to guess")
+				}
+			} else {
+				want := "[Описание изображения: На изображении чёрная кошка.]"
+				if first == "next message" {
+					want = "[Вложение не удалось загрузить или разобрать.]"
+				}
+				if len(responder.calls) != 1 || len(responder.calls[0].history) != 1 || !strings.Contains(responder.calls[0].history[0].Text, want) {
+					t.Fatalf("missing media context: %+v", responder.calls)
+				}
+			}
+			if err := service.Handle(ctx, next); err != nil || len(messenger.sent) != 2 || messenger.sent[1].ReplyToMessageID != next.MessageID {
+				t.Fatalf("next message blocked: %v, replies: %+v", err, messenger.sent)
 			}
 		})
 	}
